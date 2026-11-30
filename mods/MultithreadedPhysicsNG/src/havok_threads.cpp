@@ -6,7 +6,7 @@
 // 896f6d02e465576b6d044b36fd441835aa9c8bf6. Build: pwsh -File build.ps1 -Project mods/MultithreadedPhysicsNG -CommonLibRoot <a checkout
 // of that commit> -CacheRoot <an empty folder>, with Visual Studio 2022 (x64 C++ tools) and vcpkg (VCPKG_ROOT set).
 //
-// Multithreaded Physics NG 1.1.2: the own multithreaded Havok step of Skyrim SE 1.5.97, 1.6.640, 1.6.1170, 1.7.104 and VR 1.4.15 (simulation type 3,
+// Multithreaded Physics NG 1.1.3: the own multithreaded Havok step of Skyrim SE 1.5.97, 1.6.640, 1.6.1170, 1.7.104 and VR 1.4.15 (simulation type 3,
 // which the game contains and uses only when Skyrim.ini sets iSimType=4), switched on without a Skyrim.ini edit, with
 // the repairs it needs.
 // README.md has the ini keys, the sites and the known limits; the sites are checked first (all but 409554 and 389099),
@@ -32,6 +32,7 @@
 //   F  the contact listener fire functions, the world's (AE 61771 to 61773) and the entity's (AE 61706 to 61708): their
 //      first 6 bytes jump to Locked (LockedEntity skips the lock for a body with no listener), so every listener runs
 //      one at a time, as in the single-threaded step. The world's compact its listener array in place too.
+//   M  the world update's call of the multithreaded step (AE 77851 +0x487 -> 61417): while it runs, F lend the world lock.
 //   W the contact listener add functions (AE 60844 entity, 61383 world): their first 6 bytes jump to NoteAdd, which logs a
 //      listener from a DLL once (a troubleshooting line only; nothing shows in game). It never refuses the install.
 //   P1 the iSimType:HAVOK setting's value (AE 370080) = 4, as a Skyrim.ini key would set it. The game's init maps it to
@@ -131,11 +132,11 @@ constexpr Site kCompactions[] = {{REL::ID(61706), 0xED, 0xA8A15D, 0xAC4B5D}, {RE
                                  {REL::ID(61708), 0xEC, 0xA8A43C, 0xAC4E3C}, {REL::ID(61709), 0xFC, 0xA8A5BC, 0xAC4FBC},
                                  {REL::ID(61710), 0xFC, 0xA8A73C, 0xAC513C}, {REL::ID(61711), 0xFC, 0xA8A8BC, 0xAC52BC}};
 // F the contact listener fire functions: the world's contactPoint, collisionAdded, collisionRemoved, then the entity's
-// three. VR beside HIGGS (VR only, no AE or 1.5.97 site): H the world update's single-thread step call (HIGGS's pre-step
-// hook replaces it), M its multithreaded step call, D the single-thread step.
+// three. M the world update's multithreaded step call. VR beside HIGGS (VR only, no AE or 1.5.97 site): H the world
+// update's single-thread step call (HIGGS's pre-step hook replaces it), D the single-thread step.
 constexpr Site kFire[] = {{REL::ID(61771), 0, 0xA8CAB0, 0xAC74B0}, {REL::ID(61772), 0, 0xA8CC10, 0xAC7610}, {REL::ID(61773), 0, 0xA8CD70, 0xAC7770},
                           {REL::ID(61708), 0, 0xA8A350, 0xAC4D50}, {REL::ID(61706), 0, 0xA8A070, 0xAC4A70}, {REL::ID(61707), 0, 0xA8A1E0, 0xAC4BE0}};
-constexpr Site kHiggsCall{REL::ID(0), 0, 0, 0xDFB722}, kMtCall{REL::ID(0), 0, 0, 0xDFB787}, kStepDelta{REL::ID(0), 0, 0, 0xAB71F0};
+constexpr Site kHiggsCall{REL::ID(0), 0, 0, 0xDFB722}, kMtCall{REL::ID(77851), 0x487, 0xDA6807, 0xDFB787}, kStepDelta{REL::ID(0), 0, 0, 0xAB71F0};
 constexpr Site kRemoveListener{REL::ID(60845), 0, 0xA6C680, 0xAA7080};  // CL: hkpEntity::RemoveContactListener (SE ID 60095)
 // HS: the solver (SE ID 61420), the single-thread step's call of it (HSCF pads there) and the integrate job's call of it.
 constexpr Site kSolve{REL::ID(62314), 0, 0xAAA3D0, 0xAE4DD0}, kStepSolve{REL::ID(61809), 0x489, 0xA90049, 0xACAA49}, kJobSolve{REL::ID(81096), 0x76A, 0xE5E19A, 0xEBA3EA};
@@ -334,7 +335,7 @@ CRITICAL_SECTION g_listenerLock;
 ListenerFn g_listener[11];  // 0-4 the slots below; 5-10 the fire functions F
 struct WorldLock { volatile LONG owner, count; };  // BSReadWriteLock; bhkWorld + 0xC598 is the world lock
 std::atomic<WorldLock*> g_lent{};  // the world lock the stepping thread holds while M runs, else null
-#define MT_NAME "Multithreaded Physics NG 1.1.2"  // the name and version every log line starts with (adjacent literals join)
+#define MT_NAME "Multithreaded Physics NG 1.1.3"  // the name and version every log line starts with (adjacent literals join)
 // The ini's three log switches, read once at load: the install, OFF and setting lines; the callback detector's lines (0 = its hooks are
 // not installed); the lock's cost line (0 = the counters below are not kept).
 bool g_logStartup = true, g_logCallbacks = true, g_logLock = false;
@@ -388,8 +389,9 @@ const ListenerSlot kListeners[] = {
 // ---- VR beside HIGGS. Type 3 skips H, where HIGGS runs its pre-step and post-step work (and PLANCK's pre-step
 // callbacks) around the single-thread step D. MtStep, at M, calls whatever H leads to now; the call that reaches D from
 // there runs the game's multithreaded step with the queue, pool and dt the game loaded, so the order is the
-// single-threaded one. F (every game) take g_listenerLock, HIGGS's and PLANCK's listeners too; on VR, F also lend the
-// world lock: while M runs, the listener runs as its owner, as in the single-threaded step.
+// single-threaded one. F take g_listenerLock, HIGGS's and PLANCK's listeners too, and lend the world lock: while M runs
+// (RunMt, every game), the listener runs as its owner, as in the single-threaded step (Precision's character controller
+// callback read-locks it on 1.5.97).
 using StepFn = int (*)(Addr world, float dt);
 using MtStepFn = int (*)(Addr world, Addr queue, Addr pool, float dt);
 struct MtArgs {
@@ -772,9 +774,9 @@ bool Install() {
     for (int i = 0; i < 6; ++i)  // F: push rbx; sub rsp,20h; then the world's or the entity's listener count
         d.Check(Bytes(At(kFire[i]), i < 3 ? "\x40\x53\x48\x83\xEC\x20\x8B\x81\x60\x02\x00\x00"sv : "\x40\x53\x48\x83\xEC\x20\x0F\xB7\x81\x98\x02\x00\x00"sv),
                 "a contact listener fire function", kFire[i]);
+    d.Check(CallTo(At(kMtCall), At(kMtStep)), "the world update's multithreaded step call", kMtCall);
     if (REL::Module::IsVR()) {  // H: any call (HIGGS's pre-step hook may have written it)
         d.Check(*reinterpret_cast<const std::uint8_t*>(At(kHiggsCall)) == 0xE8, "the world update's single-thread step call", kHiggsCall);
-        d.Check(CallTo(At(kMtCall), At(kMtStep)), "the world update's multithreaded step call", kMtCall);
         d.Check(Bytes(At(kStepDelta), "\x48\x89\x5C\x24\x08\x57"sv), "the single-thread step", kStepDelta);
     }
     if (d.part) {
@@ -840,10 +842,9 @@ bool Install() {
         Watch(kEntityAdd, kEntityAddHead, 0);
         Watch(kWorldAdd, kWorldAddHead, 1);
     }
-    if (REL::Module::IsVR()) {  // D, M
+    if (REL::Module::IsVR())  // D
         g_stepOriginal = reinterpret_cast<StepFn>(Detour(At(kStepDelta), reinterpret_cast<Addr>(&StepDeltaTime)));
-        g_mtStep = reinterpret_cast<MtStepFn>(g_code.write_call<5>(At(kMtCall), &MtStep));
-    }
+    g_mtStep = reinterpret_cast<MtStepFn>(g_code.write_call<5>(At(kMtCall), REL::Module::IsVR() ? &MtStep : &RunMt));  // M
     g_simWas = *reinterpret_cast<std::int32_t*>(simType);
     *reinterpret_cast<std::int32_t*>(simType) = 4;  // P1
     if (const auto split = g_driverSplit ? SplitDiffers() : Diff{}; split.part) {
@@ -980,7 +981,7 @@ void OpenLog() {
 }  // namespace
 
 SKSEPluginInfo(
-    .Version = { 1, 1, 2, 0 },
+    .Version = { 1, 1, 3, 0 },
     .Name = "MultithreadedPhysicsNG",
     .Author = "CreationKitMcp",
     .StructCompatibility = SKSE::StructCompatibility::Independent);
