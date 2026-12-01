@@ -6,7 +6,7 @@
 // 896f6d02e465576b6d044b36fd441835aa9c8bf6. Build: pwsh -File build.ps1 -Project mods/MultithreadedPhysicsNG -CommonLibRoot <a checkout
 // of that commit> -CacheRoot <an empty folder>, with Visual Studio 2022 (x64 C++ tools) and vcpkg (VCPKG_ROOT set).
 //
-// Multithreaded Physics NG 1.1.3: the own multithreaded Havok step of Skyrim SE 1.5.97, 1.6.640, 1.6.1170, 1.7.104 and VR 1.4.15 (simulation type 3,
+// Multithreaded Physics NG 1.1.4: the own multithreaded Havok step of Skyrim SE 1.5.97, 1.6.640, 1.6.1170, 1.7.104 and VR 1.4.15 (simulation type 3,
 // which the game contains and uses only when Skyrim.ini sets iSimType=4), switched on without a Skyrim.ini edit, with
 // the repairs it needs.
 // README.md has the ini keys, the sites and the known limits; the sites are checked first (all but 409554 and 389099),
@@ -30,9 +30,20 @@
 //      The only ret of RemoveContactListener (AE 60845 +0x4A) jumps to TrimContactListeners instead, which drops
 //      trailing null slots (CAS on the count, no entry moved), so the count is 0 exactly when no listener is left.
 //   F  the contact listener fire functions, the world's (AE 61771 to 61773) and the entity's (AE 61706 to 61708): their
-//      first 6 bytes jump to Locked (LockedEntity skips the lock for a body with no listener), so every listener runs
-//      one at a time, as in the single-threaded step. The world's compact its listener array in place too.
-//   M  the world update's call of the multithreaded step (AE 77851 +0x487 -> 61417): while it runs, F lend the world lock.
+//      first 6 bytes jump to Locked (LockedIf skips the lock for a body with no listener), so every listener runs
+//      one at a time, as in the single-threaded step. The world's compact its listener array in place too. C3 the same
+//      for the entity's deprecated contact fires (AE 61709 to 61711) and the world's constraint-listener fires (AE 61769,
+//      61770), each checked apart: a difference leaves that one unlocked with one warning.
+//   M  the world update's call of the multithreaded step (AE 77851 +0x487 -> 61417): while it runs, F lend the world lock,
+//      and the global BSSpinLock (AE 400406, checked by its taker AE 13293 +0xA), which MoveTo, InitHavok and DetachHavok
+//      take, when the stepping thread holds it (indoors). H3: outdoors the job thread that queued the exterior step job
+//      (AE 18870) holds it until that job ends; the job's world update call (+0x18) records that holder, so F lend it for
+//      the whole job. H2: the helper (AE 13293) runs the holder's own take or release inside the listener lock, so it never
+//      meets a loan.
+//   H1 BSReadWriteLock's takes (AE 68233, 68234): the stepping thread's own take of the lent world lock waits, inside the
+//      listener lock, for the loan to end (checked apart: a difference leaves them as they are with one warning).
+//   C2 while the byte AE 381120 is 0 (the game runs queued destruction inline, a load-time window), M runs the single-thread
+//      step (AE 61410) instead, so a destruction never runs on a worker mid-step (checked apart, as H1).
 //   W the contact listener add functions (AE 60844 entity, 61383 world): their first 6 bytes jump to NoteAdd, which logs a
 //      listener from a DLL once (a troubleshooting line only; nothing shows in game). It never refuses the install.
 //   P1 the iSimType:HAVOK setting's value (AE 370080) = 4, as a Skyrim.ini key would set it. The game's init maps it to
@@ -40,6 +51,12 @@
 //      to 389099 at kDataLoaded instead, the exterior battle stayed type 2: its world is built before (likely).
 //   SB the solver buffer size (AE 389101, 0x400000) = SolverBufferMB MB, read by Havok's memory init (AE 77856) in the
 //      game's start-up.
+//   BS BackgroundProcessThread's task queue slots (AE 13051 +0x2B4, built by InitTESThread after plugin load): each thread
+//      that queues a background task takes a slot per priority for good; there are 10 (VR 16), and the 11th thread to
+//      queue (a Havok worker spawning a contact spark, with Workers 2 or more) got none and crashed. Raised to 128; C1 the
+//      second queue's (attach-distant-3D tasks, AE 13051 +0x1DC, mov edx,10 on every game, VR 16) too.
+//   TM bhkMemorySystem::threadInit (AE 79352 +0x2A): mov r8d,8, every Havok thread's hkThreadMemory free-list cap, = ThreadMemoryCap
+//      (8 = stock; not on VR).
 // At kDataLoaded (the iNumThreads setting exists from the game's Havok init on):
 //   P2 the iNumThreads holder (pointer at AE 409554) +0x10: the worker count the pool is built with at its first step.
 // With DriverSplit=1, the driver split's own sites (V, L, B1, B2, P, C1, C2, T, N) are a second check; when one differs
@@ -127,16 +144,33 @@ constexpr Site kThreadName{REL::ID(411641), 0, 0x302E250, 0x31883B0};       // N
 constexpr Site kMtStep{REL::ID(61417), 0, 0xA7C990, 0xAB7390}, kStepBegin{REL::ID(61418), 0, 0xA7CA00, 0xAB7400};  // A +0x1B; VR: M's target
 constexpr Site kActionsSt{REL::ID(80478), 0, 0xE2FA20, 0xE84A20}, kActionsMt{REL::ID(81096), 0, 0xE5DA30, 0xEB9C80};
 constexpr Site kSolverBuffer{REL::ID(389101), 0, 0x1E08578, 0x1EC82A4};  // SB: the size Havok's memory init (AE 77856 +0x45) reads
+constexpr Site kMemCap{REL::ID(79352), 0x2A, 0xDF93D7, 0};  // TM: bhkMemorySystem::threadInit's mov r8d,8 = hkThreadMemory's free-list cap (no VR site)
+// BS: AE lea r8d,[rdx+4] (rdx = 6 priorities) is the slot count; on 1.5.97 and VR the thread's constructor gets it in mov edx,10 (VR 16).
+// kBackground holds the thread at +0xB0, whose priority queue (+0x70, VR +0x78) has its queues at +8 and their count at +0x10.
+constexpr Site kSlots{REL::ID(13051), 0x2B4, 0x14751E, 0x157F4F}, kBackground{REL::ID(400332), 0, 0x1EBEB48, 0x1F83228};
+constexpr Site kSlots2{REL::ID(13051), 0x1DC, 0x1474C5, 0x157EF5};  // C1: the second queue's mov edx,10 (VR 16) on every game
+// M: the spin lock the physics update holds (1.6.1170 020F7628), checked by the lea rcx,[it] of its lock helper (MoveTo, InitHavok, DetachHavok).
+constexpr Site kSpinLock{REL::ID(400406), 0, 0x1EBF748, 0x1F83E28}, kSpinTaker{REL::ID(13293), 0xA, 0x153060, 0x163AB0};
+// H1: BSReadWriteLock's LockForRead and LockForWrite, the takes of every such lock (the world lock's too).
+constexpr Site kLockRead{REL::ID(68233), 0, 0xC072D0, 0xC42150}, kLockWrite{REL::ID(68234), 0, 0xC07350, 0xC421D0};
+constexpr Site kSpinEntry{REL::ID(13293), 0, 0x153000, 0x163A50};  // H2: the spin lock helper (take or release)
+constexpr Site kExtStep{REL::ID(18870), 0x18, 0x25F128, 0x2705D8};  // H3: the exterior step job's call [rax+190h] (world update)
 // CL: the js of each listener fire function's compaction (1.5.97: SE IDs 60844 to 60849).
 constexpr Site kCompactions[] = {{REL::ID(61706), 0xED, 0xA8A15D, 0xAC4B5D}, {REL::ID(61707), 0xED, 0xA8A2CD, 0xAC4CCD},
                                  {REL::ID(61708), 0xEC, 0xA8A43C, 0xAC4E3C}, {REL::ID(61709), 0xFC, 0xA8A5BC, 0xAC4FBC},
                                  {REL::ID(61710), 0xFC, 0xA8A73C, 0xAC513C}, {REL::ID(61711), 0xFC, 0xA8A8BC, 0xAC52BC}};
 // F the contact listener fire functions: the world's contactPoint, collisionAdded, collisionRemoved, then the entity's
 // three. M the world update's multithreaded step call. VR beside HIGGS (VR only, no AE or 1.5.97 site): H the world
-// update's single-thread step call (HIGGS's pre-step hook replaces it), D the single-thread step.
+// update's single-thread step call (HIGGS's pre-step hook replaces it), D the single-thread step (C2 calls it on every game).
 constexpr Site kFire[] = {{REL::ID(61771), 0, 0xA8CAB0, 0xAC74B0}, {REL::ID(61772), 0, 0xA8CC10, 0xAC7610}, {REL::ID(61773), 0, 0xA8CD70, 0xAC7770},
                           {REL::ID(61708), 0, 0xA8A350, 0xAC4D50}, {REL::ID(61706), 0, 0xA8A070, 0xAC4A70}, {REL::ID(61707), 0, 0xA8A1E0, 0xAC4BE0}};
-constexpr Site kHiggsCall{REL::ID(0), 0, 0, 0xDFB722}, kMtCall{REL::ID(77851), 0x487, 0xDA6807, 0xDFB787}, kStepDelta{REL::ID(0), 0, 0, 0xAB71F0};
+// C3: the entity's deprecated contact fires (u16 count at +0x298, as F's), then the world's constraint-listener fires (u32
+// count at +0x1E0), which the solver reaches on workers. The constraint-violation fire (61768) runs on S only.
+constexpr Site kOtherFire[] = {{REL::ID(61709), 0, 0xA8A4C0, 0xAC4EC0}, {REL::ID(61710), 0, 0xA8A640, 0xAC5040}, {REL::ID(61711), 0, 0xA8A7C0, 0xAC51C0},
+                               {REL::ID(61769), 0, 0xA8C7D0, 0xAC71D0}, {REL::ID(61770), 0, 0xA8C940, 0xAC7340}};
+constexpr Site kHiggsCall{REL::ID(0), 0, 0, 0xDFB722}, kMtCall{REL::ID(77851), 0x487, 0xDA6807, 0xDFB787}, kStepDelta{REL::ID(61410), 0, 0xA7C7F0, 0xAB71F0};
+// C2: the byte QueueUpdateDestructibleObject reads: 0 (a load-time window) runs the queued destruction inline; 1 in every image.
+constexpr Site kTasksQueued{REL::ID(381120), 0, 0x1DEF8A0, 0x1EACB28};
 constexpr Site kRemoveListener{REL::ID(60845), 0, 0xA6C680, 0xAA7080};  // CL: hkpEntity::RemoveContactListener (SE ID 60095)
 // HS: the solver (SE ID 61420), the single-thread step's call of it (HSCF pads there) and the integrate job's call of it.
 constexpr Site kSolve{REL::ID(62314), 0, 0xAAA3D0, 0xAE4DD0}, kStepSolve{REL::ID(61809), 0x489, 0xA90049, 0xACAA49}, kJobSolve{REL::ID(81096), 0x76A, 0xE5E19A, 0xEBA3EA};
@@ -216,16 +250,29 @@ struct Diff {
 // Thunks and the scratch table live within 2 GB of the game's code; SKSE's shared trampoline is not used.
 SKSE::Trampoline g_code{"MultithreadedPhysicsNG"};
 
-// ---- G6: one triangle scratch slot per OS thread. Threads past the table share its last slot, as all game threads
-// share slot 0 in the game.
+// ---- G6: one triangle scratch slot per OS thread. C4: a thread claims the first free slot and gives it back when it
+// exits; only past 127 live threads do they share the last slot, as all game threads share slot 0 in the game.
 constexpr int kScratchSlots = 128;
 constexpr std::size_t kScratchSlot = 0x180;
-std::atomic<int> g_scratchUsed{0};
-thread_local int t_scratch = -1;
+std::atomic<bool> g_slotUsed[kScratchSlots];
+struct ScratchGuard {
+    int i = -1;
+    ~ScratchGuard() {
+        if (i >= 0) g_slotUsed[i].store(false, std::memory_order_release);
+    }
+};
+thread_local ScratchGuard t_scratch;
 
 void* ScratchSlot(DWORD) {  // replaces TlsGetValue(hkThreadNumber)
-    if (t_scratch < 0) t_scratch = std::min(g_scratchUsed.fetch_add(1, std::memory_order_relaxed), kScratchSlots - 1);
-    return reinterpret_cast<void*>(static_cast<std::intptr_t>(t_scratch));
+    if (t_scratch.i < 0) {
+        t_scratch.i = kScratchSlots - 1;  // all taken: shared, as before
+        for (int i = 0; i < kScratchSlots - 1; ++i)
+            if (bool f = false; g_slotUsed[i].compare_exchange_strong(f, true)) {
+                t_scratch.i = i;
+                break;
+            }
+    }
+    return reinterpret_cast<void*>(static_cast<std::intptr_t>(t_scratch.i));
 }
 
 // ---- Q1: the queue's cinfo leaves noSpu (+4) 0, which shifts every queue index by 20 past the queue's room. Set
@@ -332,10 +379,12 @@ void* LifoAlloc(void* self, int size) {
 // (as the M4d build's CallbackLock=1, which ran live). Every slot takes integer arguments only.
 using ListenerFn = Addr (*)(Addr, Addr, Addr, Addr);
 CRITICAL_SECTION g_listenerLock;
-ListenerFn g_listener[11];  // 0-4 the slots below; 5-10 the fire functions F
-struct WorldLock { volatile LONG owner, count; };  // BSReadWriteLock; bhkWorld + 0xC598 is the world lock
+ListenerFn g_listener[16];  // 0-4 the slots below; 5-10 the fire functions F; 11-15 C3's
+struct WorldLock { volatile LONG owner, count; };  // BSReadWriteLock (bhkWorld + 0xC598 is the world lock) and BSSpinLock
 std::atomic<WorldLock*> g_lent{};  // the world lock the stepping thread holds while M runs, else null
-#define MT_NAME "Multithreaded Physics NG 1.1.3"  // the name and version every log line starts with (adjacent literals join)
+WorldLock* g_spin = nullptr;       // kSpinLock, once checked
+std::atomic<LONG> g_spinHolder{};  // H2: the stepping thread's own hold while M runs; H3: the exterior step job's holder; else 0
+#define MT_NAME "Multithreaded Physics NG 1.1.4"  // the name and version every log line starts with (adjacent literals join)
 // The ini's three log switches, read once at load: the install, OFF and setting lines; the callback detector's lines (0 = its hooks are
 // not installed); the lock's cost line (0 = the counters below are not kept).
 bool g_logStartup = true, g_logCallbacks = true, g_logLock = false;
@@ -366,7 +415,10 @@ Addr Locked(Addr a, Addr b, Addr c, Addr d) {
     const auto lock = g_lent.load();
     const auto tid = static_cast<LONG>(GetCurrentThreadId());
     const LONG was = lock && lock->owner != tid ? InterlockedExchange(&lock->owner, tid) : 0;
+    const LONG holder = g_spinHolder.load();
+    const LONG spinWas = holder && holder != tid && g_spin->owner == holder ? InterlockedExchange(&g_spin->owner, tid) : 0;
     const auto result = g_listener[I](a, b, c, d);
+    if (spinWas) InterlockedExchange(&g_spin->owner, spinWas);
     if (was) InterlockedExchange(&lock->owner, was);
     LeaveCriticalSection(&g_listenerLock);
     return result;
@@ -386,6 +438,54 @@ const ListenerSlot kListeners[] = {
     {{REL::ID(196406), 0, 0x15A9270, 0x1620460}, 0x40, {REL::ID(26068), 0, 0x3A8390, 0x3B7F00}, &Locked<4>},  //    slot 8
 };
 
+// ---- H1: while a worker holds the world lock on loan, its owner is the worker, so the stepping thread's own take of it
+// would wait on its own write hold for ever. That take runs inside the listener lock, where no loan is out and the
+// stepping thread is the owner again: a re-entrant take. Only the stepping thread does so: another thread would wait on
+// the write bit holding the listener lock, and the step with it. Releases need nothing (no owner check).
+using TakeFn = void (*)(WorldLock*);
+Addr g_take[2];                 // 0 LockForRead, 1 LockForWrite (originals)
+std::atomic<LONG> g_stepper{};  // the thread running M, else 0
+template <int I>
+void LentTake(WorldLock* lock) {
+    if (lock != g_lent.load(std::memory_order_relaxed) || g_stepper.load(std::memory_order_relaxed) != static_cast<LONG>(GetCurrentThreadId()))
+        return reinterpret_cast<TakeFn>(g_take[I])(lock);
+    EnterCriticalSection(&g_listenerLock);
+    reinterpret_cast<TakeFn>(g_take[I])(lock);
+    LeaveCriticalSection(&g_listenerLock);
+}
+// ---- H2: the same for the spin lock: the holder's own take or release in the helper during a loan would spin on its own
+// hold, or skip the release (owner not this thread) and leak the count. It runs inside the listener lock, as the owner.
+// The lock is held for the call only: across a nested section, a worker waiting for it to fire would deadlock.
+using SpinFn = Addr (*)(Addr, char);  // helper 13293: (unused, take)
+Addr g_spinTake;
+Addr SpinTake(Addr x, char take) {
+    if (g_spinHolder.load(std::memory_order_relaxed) != static_cast<LONG>(GetCurrentThreadId())) return reinterpret_cast<SpinFn>(g_spinTake)(x, take);
+    EnterCriticalSection(&g_listenerLock);
+    const auto r = reinterpret_cast<SpinFn>(g_spinTake)(x, take);
+    LeaveCriticalSection(&g_listenerLock);
+    return r;
+}
+
+// ---- TM: the memory lever. TM raises the free-list cap of every Havok thread's hkThreadMemory (+0x10; stock 8), so
+// fewer blocks pass through the one critical section of the shared bhkThreadMemorySource (hkThreadMemory +8, its lock at
+// +0x10). A worker's thread init sets its cap and source after the router
+// init (G1) returns, so it is read on the stepping thread's step calls, never in Router.
+int g_memCap = 8, g_capNow = 8;  // the ini, 8 to 64; g_capNow what threadInit now holds (8 = stock)
+int g_levSteps = 0;              // multithreaded steps so far, up to the proof line
+
+void MemoryLevers() {
+    if (g_levSteps > 300) return;
+    const auto used = std::min<int>(g_cachesUsed.load(), static_cast<int>(std::size(g_caches)));
+    if (++g_levSteps != 300 || !g_logStartup) return;  // the proof: the cap on the pool workers and on this thread
+    int have = 0;
+    for (int i = 0; i < used; ++i) have += *reinterpret_cast<const std::uint32_t*>(g_caches[i].bytes + 0x10) == static_cast<std::uint32_t>(g_capNow);
+    std::string stepping = "unread";  // AE only: the router's thread cache
+    if (REL::Module::IsAE())
+        if (const auto router = reinterpret_cast<Addr>(TlsGetValue(*reinterpret_cast<const DWORD*>(REL::ID(407383).address()))); router)
+            if (const auto cache = Read(router + 0x70)) stepping = std::to_string(*reinterpret_cast<const std::uint32_t*>(cache + 0x10));
+    SKSE::log::info(MT_NAME ": thread memory cap {}: {} of {} pool workers, stepping thread {}", g_capNow, have, used, stepping);
+}
+
 // ---- VR beside HIGGS. Type 3 skips H, where HIGGS runs its pre-step and post-step work (and PLANCK's pre-step
 // callbacks) around the single-thread step D. MtStep, at M, calls whatever H leads to now; the call that reaches D from
 // there runs the game's multithreaded step with the queue, pool and dt the game loaded, so the order is the
@@ -400,14 +500,34 @@ struct MtArgs {
 thread_local MtArgs tl_mt{};
 StepFn g_stepOriginal;
 MtStepFn g_mtStep;
+// C2: while the game runs queued destruction inline, a destruction caused on a worker (re-entrant under the lent world
+// lock) would change the world while the other workers step. M runs the single-thread step then: every listener on S.
+StepFn g_stepSt;                              // D (on VR its detour's stub)
+const std::uint8_t* g_tasksQueued = nullptr;  // kTasksQueued, once checked
 
 int RunMt(Addr world, Addr queue, Addr pool, float dt) {  // world: the hkpWorld; +0x430 its bhkWorld
+    if (g_tasksQueued && !*g_tasksQueued) return g_stepSt(world, dt);  // C2
+    MemoryLevers();
+    const auto tid = static_cast<LONG>(GetCurrentThreadId());
     const auto bhk = *reinterpret_cast<Addr*>(world + 0x430);
     const auto lock = bhk ? reinterpret_cast<WorldLock*>(bhk + 0xC598) : nullptr;
-    g_lent = lock && lock->owner == static_cast<LONG>(GetCurrentThreadId()) ? lock : nullptr;
+    g_lent = lock && lock->owner == tid ? lock : nullptr;
+    g_stepper = tid;
+    const LONG spinWas = g_spinHolder;  // H3: the exterior step job's holder, else 0
+    if (g_spin && g_spin->owner == tid) g_spinHolder = tid;  // H2: the stepping thread's own hold
     const auto result = g_mtStep(world, queue, pool, dt);
-    g_lent = nullptr;
+    g_spinHolder = spinWas, g_lent = nullptr, g_stepper = 0;
     return result;
+}
+// H3: the exterior step job (AE 18870) runs only while the job thread that queued it holds kSpinLock (taken before the
+// queue, released after JobList::Finish, which waits for this job), so F lend it for the whole world update.
+Addr ExtStep(Addr world, Addr arg) {
+    g_spinHolder = g_spin->owner;
+    const auto r = reinterpret_cast<Addr (*)(Addr, Addr)>((*reinterpret_cast<Addr**>(world))[0x190 / 8])(world, arg);
+    EnterCriticalSection(&g_listenerLock);  // H3/P3: a loan still out (a listener fired off this job) returns before the job ends
+    g_spinHolder = 0;
+    LeaveCriticalSection(&g_listenerLock);
+    return r;
 }
 int MtStep(Addr world, Addr queue, Addr pool, float dt) {
     const auto pre = RipTarget(At(kHiggsCall), 5);
@@ -421,18 +541,20 @@ int StepDeltaTime(Addr world, float dt) {
     const auto a = std::exchange(tl_mt, {});
     return RunMt(world, a.queue, a.pool, dt);
 }
-template <int I>
-Addr LockedEntity(Addr a, Addr b, Addr c, Addr d) {  // an entity's list (u16 count at +0x298) grows only outside the step
-    return *reinterpret_cast<const std::uint16_t*>(a + 0x298) ? Locked<I>(a, b, c, d) : g_listener[I](a, b, c, d);
+template <int I, std::size_t Off, class N>
+Addr LockedIf(Addr a, Addr b, Addr c, Addr d) {  // a listener list (count N at a + Off) grows only outside the step
+    return *reinterpret_cast<const N*>(a + Off) ? Locked<I>(a, b, c, d) : g_listener[I](a, b, c, d);
 }
 // fn's first 6 bytes (whole instructions, none rip-relative) become a jump to `to`; returns a stub running them, then fn + 6.
-Addr Detour(Addr fn, Addr to) {
+// `out`, when given, gets the stub before the jump is written (fn may run on other threads meanwhile).
+Addr Detour(Addr fn, Addr to, Addr* out = nullptr) {
     std::uint8_t stub[20] = {};
     std::memcpy(stub, reinterpret_cast<const void*>(fn), 6);
     stub[6] = 0xFF, stub[7] = 0x25;  // jmp [rip]
     const Addr next = fn + 6;
     std::memcpy(stub + 12, &next, sizeof(next));
     const auto at = reinterpret_cast<Addr>(std::memcpy(g_code.allocate(sizeof(stub)), stub, sizeof(stub)));
+    if (out) *out = at;
     g_code.write_branch<6>(fn, to);
     return at;
 }
@@ -794,7 +916,7 @@ bool Install() {
                                dll.empty() ? "Another mod"s : dll, d.part, dll.empty() ? "that mod"s : dll, kHelp);
         return false;
     }
-    g_code.create(kScratchSlots * kScratchSlot + 512);
+    g_code.create(kScratchSlots * kScratchSlot + 1024);
     auto table = reinterpret_cast<Addr>(g_code.allocate(kScratchSlots * kScratchSlot + 16));
     table = (table + 15) & ~Addr{15};  // movaps
     const Addr leas[] = {At(kDecodeALea), decodeB + 0xB};
@@ -834,8 +956,22 @@ bool Install() {
     std::uint8_t jump[5] = {0xE9};
     std::memcpy(jump + 1, &rel, sizeof(rel));
     REL::safe_write(ret, jump, sizeof(jump));  // CL: the ret becomes jmp to the stub
-    const ListenerFn fire[] = {&Locked<5>, &Locked<6>, &Locked<7>, &LockedEntity<8>, &LockedEntity<9>, &LockedEntity<10>};
+    using Entity = std::uint16_t;
+    const ListenerFn fire[] = {&Locked<5>, &Locked<6>, &Locked<7>, &LockedIf<8, 0x298, Entity>, &LockedIf<9, 0x298, Entity>, &LockedIf<10, 0x298, Entity>};
     for (int i = 0; i < 6; ++i) g_listener[5 + i] = reinterpret_cast<ListenerFn>(Detour(At(kFire[i]), reinterpret_cast<Addr>(fire[i])));  // F
+    const ListenerFn other[] = {&LockedIf<11, 0x298, Entity>, &LockedIf<12, 0x298, Entity>, &LockedIf<13, 0x298, Entity>,
+                                &LockedIf<14, 0x1E0, std::uint32_t>, &LockedIf<15, 0x1E0, std::uint32_t>};
+    for (int i = 0; i < 5; ++i)  // C3: push rbx; sub rsp,20h; mov [rsp+38h],rsi / push rbx; sub rsp,30h; mov eax,[rcx+1E0h]
+        if (const auto f = At(kOtherFire[i]); Bytes(f, i < 3 ? "\x40\x53\x48\x83\xEC\x20\x48\x89\x74\x24\x38"sv : "\x40\x53\x48\x83\xEC\x30\x8B\x81\xE0\x01\x00\x00"sv))
+            g_listener[11 + i] = reinterpret_cast<ListenerFn>(Detour(f, reinterpret_cast<Addr>(other[i])));
+        else if (g_logStartup)
+            SKSE::log::warn(MT_NAME ": a listener fire function is left unlocked (the rest is on): another mod changed {}", Where(kOtherFire[i]));
+    const auto read = At(kLockRead), write = At(kLockWrite);  // H1: push rdi; sub rsp,20h / mov [rsp+18h],rsi; push rdi on every game
+    if (const bool r = Bytes(read, "\x40\x57\x48\x83\xEC\x20"sv); r && Bytes(write, "\x48\x89\x74\x24\x18\x57"sv)) {
+        Detour(read, reinterpret_cast<Addr>(&LentTake<0>), &g_take[0]);
+        Detour(write, reinterpret_cast<Addr>(&LentTake<1>), &g_take[1]);
+    } else if (g_logStartup)
+        SKSE::log::warn(MT_NAME ": the world lock's own take is not guarded (the rest is on): another mod changed {}", Where(r ? kLockWrite : kLockRead));
     g_exe = reinterpret_cast<Addr>(GetModuleHandleW(nullptr));
     g_exeSize = reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_exe + reinterpret_cast<const IMAGE_DOS_HEADER*>(g_exe)->e_lfanew)->OptionalHeader.SizeOfImage;
     if (g_logCallbacks) {  // W
@@ -844,7 +980,13 @@ bool Install() {
     }
     if (REL::Module::IsVR())  // D
         g_stepOriginal = reinterpret_cast<StepFn>(Detour(At(kStepDelta), reinterpret_cast<Addr>(&StepDeltaTime)));
-    g_mtStep = reinterpret_cast<MtStepFn>(g_code.write_call<5>(At(kMtCall), REL::Module::IsVR() ? &MtStep : &RunMt));  // M
+    const auto queued = At(kTasksQueued);  // C2: the byte 1; D mov [rsp+8],rbx; push rdi (VR: checked above, then detoured)
+    if (const bool q = *reinterpret_cast<const std::uint8_t*>(queued) == 1; q && (REL::Module::IsVR() || Bytes(At(kStepDelta), "\x48\x89\x5C\x24\x08\x57"sv))) {
+        g_stepSt = REL::Module::IsVR() ? g_stepOriginal : reinterpret_cast<StepFn>(At(kStepDelta));
+        g_tasksQueued = reinterpret_cast<const std::uint8_t*>(queued);
+    } else if (g_logStartup)
+        SKSE::log::warn(MT_NAME ": load-time destruction is not kept on the stepping thread (the rest is on): another mod changed {}", Where(q ? kStepDelta : kTasksQueued));
+    g_mtStep =reinterpret_cast<MtStepFn>(g_code.write_call<5>(At(kMtCall), REL::Module::IsVR() ? &MtStep : &RunMt));  // M
     g_simWas = *reinterpret_cast<std::int32_t*>(simType);
     *reinterpret_cast<std::int32_t*>(simType) = 4;  // P1
     if (const auto split = g_driverSplit ? SplitDiffers() : Diff{}; split.part) {
@@ -883,11 +1025,53 @@ bool Install() {
         if (g_solverMB != 4) *solver = g_solverMB * 1048576;  // SB
         g_solver = "; solver buffer " + std::to_string(g_solverMB) + " MB";
     }
+    if (g_memCap != 8) {  // TM: write the cap into the imm32 of mov r8d,8
+        const auto cap = At(kMemCap);
+        if (REL::Module::IsVR()) {
+            if (g_logStartup) SKSE::log::warn(MT_NAME ": ThreadMemoryCap={} is not applied on VR (no checked site): the cap stays 8", g_memCap);
+        } else if (Bytes(cap, "\x41\xB8\x08\x00\x00\x00"sv)) {
+            const auto value = static_cast<std::uint32_t>(g_memCap);
+            REL::safe_write(cap + 2, &value, 4);
+            g_capNow = g_memCap;
+        } else if (g_logStartup)
+            SKSE::log::warn(MT_NAME ": thread memory cap is OFF (the rest is on): another mod changed {}", Where(kMemCap));
+    }
+    const auto slots = At(kSlots);  // BS: the count becomes 6 + 0x7A, or the mov's imm32 0x80
+    const bool ae = REL::Module::IsAE();
+    if (ae ? Bytes(slots, "\x44\x8D\x42\x04"sv) : Bytes(slots, REL::Module::IsVR() ? "\xBA\x10\x00\x00\x00\x48\x8B\xC8\xE8"sv : "\xBA\x0A\x00\x00\x00\x48\x8B\xC8\xE8"sv)) {
+        const std::uint8_t count = ae ? 0x7A : 0x80;
+        REL::safe_write(slots + (ae ? 3 : 1), &count, 1);
+    } else if (g_logStartup)
+        SKSE::log::warn(MT_NAME ": background task slots left as they are (the rest is on): another mod changed {}", Where(kSlots));
+    if (const auto slots2 = At(kSlots2); Bytes(slots2, REL::Module::IsVR() ? "\xBA\x10\x00\x00\x00"sv : "\xBA\x0A\x00\x00\x00"sv)) {  // C1
+        const std::uint8_t count = 0x80;
+        REL::safe_write(slots2 + 1, &count, 1);
+    } else if (g_logStartup)
+        SKSE::log::warn(MT_NAME ": background task slots left as they are (the rest is on): another mod changed {}", Where(kSlots2));
+    const auto taker = At(kSpinTaker), entry = At(kSpinEntry);  // H2: sub rsp,28h; test dl,dl (1.5.97, VR: mov [rsp+8],rbx; push rdi)
+    if (const bool t = Bytes(taker, "\x48\x8D\x0D"sv) && RipTarget(taker, 7) == At(kSpinLock);
+        t && Bytes(entry, REL::Module::IsAE() ? "\x48\x83\xEC\x28\x84\xD2"sv : "\x48\x89\x5C\x24\x08\x57"sv)) {
+        Detour(entry, reinterpret_cast<Addr>(&SpinTake), &g_spinTake);
+        g_spin = reinterpret_cast<WorldLock*>(At(kSpinLock));
+        if (const auto ext = At(kExtStep); Bytes(ext, "\xFF\x90\x90\x01\x00\x00"sv))  // H3
+            g_code.write_call<6>(ext, &ExtStep);  // its return reads a [rip] that is not there: unused
+        else if (g_logStartup)
+            SKSE::log::warn(MT_NAME ": the physics update's spin lock is not lent outdoors (the rest is on): another mod changed {}", Where(kExtStep));
+    } else if (g_logStartup)
+        SKSE::log::warn(MT_NAME ": the physics update's spin lock is not lent (the rest is on): another mod changed {}", Where(t ? kSpinEntry : kSpinTaker));
     return true;
 }
 
 // At kDataLoaded: the worker count, then the one install line with the type the game's init chose.
 void SwitchOn() {
+    if (g_logStartup) {  // BS read back: each priority queue's slot table, slots then slots taken so far
+        const Addr thread = Read(At(kBackground)) ? Read(Read(At(kBackground)) + 0xB0) : 0, queue = thread ? Read(thread + (REL::Module::IsVR() ? 0x78 : 0x70)) : 0;
+        std::string line;
+        for (std::uint32_t i = 0; queue && i < *reinterpret_cast<const std::uint32_t*>(queue + 0x10); ++i)
+            if (const auto q = Read(Read(queue + 8) + i * 8), table = q ? Read(q + 0x28) : 0; table)
+                line += std::format(" {}/{}", *reinterpret_cast<const std::uint32_t*>(table), *reinterpret_cast<const std::uint32_t*>(table + 0x10));
+        SKSE::log::info(MT_NAME ": background task slots per priority (slots/taken):{}", line.empty() ? " not built"s : line);
+    }
     auto* holder = reinterpret_cast<std::uint8_t*>(Read(At(kThreads)));
     if (const auto remove = At(kRemoveListener); Hscf(remove)) {  // whichever loaded first, HSCF wrote at its load
         g_hscfRemove = reinterpret_cast<RemoveFn>(remove + 5 + *reinterpret_cast<const std::int32_t*>(remove + 1));
@@ -981,7 +1165,7 @@ void OpenLog() {
 }  // namespace
 
 SKSEPluginInfo(
-    .Version = { 1, 1, 3, 0 },
+    .Version = { 1, 1, 4, 0 },
     .Name = "MultithreadedPhysicsNG",
     .Author = "CreationKitMcp",
     .StructCompatibility = SKSE::StructCompatibility::Independent);
@@ -1008,10 +1192,15 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     g_workers = std::clamp(static_cast<int>(GetPrivateProfileIntA("General", "Workers", 2, ini.c_str())), 1, 11);
     g_driverSplit = GetPrivateProfileIntA("General", "DriverSplit", 0, ini.c_str());
     g_actionsInJobs = GetPrivateProfileIntA("General", "ActionsInJobs", 0, ini.c_str());
-    g_solverMB = static_cast<int>(GetPrivateProfileIntA("General", "SolverBufferMB", 4, ini.c_str()));
+    g_solverMB = static_cast<int>(GetPrivateProfileIntA("General", "SolverBufferMB", 8, ini.c_str()));
     if (g_solverMB < 4 || g_solverMB > 128) {
-        if (g_logStartup) SKSE::log::warn(MT_NAME ": SolverBufferMB={} is not 4 to 128: 4 used", g_solverMB);
-        g_solverMB = 4;
+        if (g_logStartup) SKSE::log::warn(MT_NAME ": SolverBufferMB={} is not 4 to 128: 8 used", g_solverMB);
+        g_solverMB = 8;
+    }
+    g_memCap = static_cast<int>(GetPrivateProfileIntA("General", "ThreadMemoryCap", 64, ini.c_str()));
+    if (g_memCap < 8 || g_memCap > 64) {
+        if (g_logStartup) SKSE::log::warn(MT_NAME ": ThreadMemoryCap={} is not 8 to 64: 8 used", g_memCap);
+        g_memCap = 8;
     }
     if (g_logStartup) SKSE::log::info(MT_NAME " on game {}: Enabled=1 Workers={} DriverSplit={} ActionsInJobs={} SolverBufferMB={}",
                     version.string("."), g_workers, g_driverSplit ? 1 : 0, g_actionsInJobs ? 1 : 0, g_solverMB);
