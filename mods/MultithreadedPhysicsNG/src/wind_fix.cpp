@@ -18,6 +18,14 @@
 // +0x450 `jne +1Bh` (75 1B) becomes a 2-byte nop (66 90): every crossing splits, once (the island is no longer sparse).
 // The patch is inside the job's body, not at an entry.
 //
+// RR retry row fix (with multithreading only), a Havok bug. When the solver's buffer ask is refused, the integrate job
+// (AE 81096) retries: it sets its thread's hkThreadNumber (TLS) to 1, polls the job queue once without waiting, and puts
+// its own number back. Thread number 1's queue row starts with the broadphase queue, so every retrying thread can take a
+// broadphase piece of an island whose export job is still queued and spin in it waiting for that export: once all
+// threads spin, nothing takes the export, a permanent freeze. At +0xA8 `mov edx,r15d` (41 8B D7, r15d = 1) becomes
+// `mov edx,eax; nop` (8B D0 90): eax still holds the TlsGetValue result from +0x96 (+0x9C and +0xA2 write ecx and r15d
+// only), so the retry polls with its own row; r15d stays 1 for the no-wait flag (+0xB4) and the requeue priority.
+//
 // TC time-change fix (TimeChangeFix=1), a vanilla bug in every simulation type; AE only (1.5.97 and VR retune from the step
 // alone, with no GTM read).
 // Each world update (AE 77851) retunes the solver with r = stepDt / (fMaxTime x GTM): iterations max(2, max(4, ceil(GTM x
@@ -64,6 +72,18 @@ void InstallSparseSplitFix(std::uintptr_t integrateJob, const char* log) {
     if (log) SKSE::log::info("{}: sparse split fix: {}", log, same ? "on" : "skipped, bytes differ");
 }
 
+// At kDataLoaded, with multithreading installed. Arguments as InstallSparseSplitFix's.
+void InstallRetryRowFix(std::uintptr_t integrateJob, const char* log) {
+    constexpr std::uint8_t stock[] = {0xFF, 0x15, 0, 0, 0, 0, 0x8B, 0x0D, 0, 0, 0, 0, 0x41, 0xBF, 0x01, 0x00, 0x00, 0x00, 0x41, 0x8B, 0xD7, 0x48, 0x8B, 0xF8},
+                           mask[] = {1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, fixed[] = {0x8B, 0xD0, 0x90};
+    const auto at = integrateJob + 0x96;  // call [TlsGetValue]; mov ecx,[tls index]; mov r15d,1; mov edx,r15d; mov rdi,rax
+    bool same = true;
+    for (std::size_t i = 0; i < sizeof(stock); ++i) same &= !mask[i] || reinterpret_cast<const std::uint8_t*>(at)[i] == stock[i];
+    if (same) REL::safe_write(at + 0x12, fixed, sizeof(fixed));
+    if (log && same) SKSE::log::info("{}: retry row fix: on", log);
+    else if (log) SKSE::log::warn("{}: retry row fix is OFF (the rest is on): the bytes at the integrate job +0xA8 differ", log);
+}
+
 namespace {
 SKSE::Trampoline g_fixCode{"MultithreadedPhysicsNG fixes"};  // within 2 GB of the game's code: the load below reaches it
 const float* g_gtm = nullptr;                                 // the game's global time multiplier
@@ -77,6 +97,7 @@ void TimeStep(float seconds, std::uintptr_t mode, std::uintptr_t vats) {  // rdx
 }
 std::atomic<bool> g_tcOn{false};
 std::uintptr_t g_call = 0, g_load = 0;  // TC's call site and GTM load
+const volatile std::uint32_t* g_frames = nullptr;  // the game's frame count (AE 380737): Main::Update (36564) adds 1 a frame
 std::int32_t g_disp = 0;                // the load's original disp32
 }  // namespace
 
@@ -102,6 +123,7 @@ void InstallTimeChangeFix(bool on, const char* log) {
             g_timeStep = reinterpret_cast<decltype(g_timeStep)>(g_fixCode.write_call<5>(call, &TimeStep));
             std::memcpy(&g_disp, reinterpret_cast<const void*>(load + 4), 4);
             REL::safe_write(load + 4, &rel, sizeof(rel));
+            g_frames = reinterpret_cast<const volatile std::uint32_t*>(REL::ID(380737).address());
             g_call = call, g_load = load, g_tcOn = true;
         }
     }
@@ -109,18 +131,19 @@ void InstallTimeChangeFix(bool on, const char* log) {
 }
 
 // At M before each step (RunMt), on the stepping thread: a job thread outdoors (Job_Cell_animations), while the main
-// thread, which makes the time step call once a frame (UpdateTimeManager), waits for it. One world update a frame, so
-// 600 steps with no TimeStep call (10 s at 60 fps) mean a later hooker of the call no longer calls ours: the copy would
-// stay at an old GTM. The load reads the GTM again (its original disp32; this update passed it, and the main thread
-// waits), once. Returns where the call now leads (for the log line), else 0.
+// thread, which makes the time step call once a frame (UpdateTimeManager), waits for it. Main::Update adds 1 to the frame
+// count and calls UpdateTimeManager once each, so 600 frames with world steps and no TimeStep call (10 s at 60 fps) mean
+// a later hooker of the call no longer calls ours: the copy would stay at an old GTM. Frames, not steps: a cell load
+// runs inside one Main::Update (its queued load, 40438, at the top) and steps the world there with no time step call,
+// 600 steps in a 4 s load with 160 ragdolls and fMaxTime 0.0069 (job 1111c). The load reads the GTM again (its original
+// disp32; this update passed it, and the main thread waits), once. Returns where the call now leads (for the log line),
+// else 0.
 std::uintptr_t TimeChangeWatch() {
-    static std::atomic<std::uint32_t> seen{0}, missed{0};
+    static std::atomic<std::uint32_t> seen{~0u}, since{0};  // TimeStep's count at the last step, the frame it last changed
     if (!g_tcOn.load(std::memory_order_relaxed)) return 0;
-    if (const auto n = g_timeSteps.load(std::memory_order_relaxed); n != seen.load(std::memory_order_relaxed)) {
-        seen.store(n, std::memory_order_relaxed), missed.store(0, std::memory_order_relaxed);
-        return 0;
-    }
-    if (missed.fetch_add(1, std::memory_order_relaxed) + 1 < 600 || !g_tcOn.exchange(false)) return 0;
+    const std::uint32_t n = g_timeSteps.load(std::memory_order_relaxed), f = *g_frames;
+    if (n != seen.exchange(n, std::memory_order_relaxed)) since.store(f, std::memory_order_relaxed);
+    if (f - since.load(std::memory_order_relaxed) < 600 || !g_tcOn.exchange(false)) return 0;
     REL::safe_write(g_load + 4, &g_disp, sizeof(g_disp));
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<const void*>(g_load + 4), sizeof(g_disp));
     return *reinterpret_cast<const std::uint8_t*>(g_call) == 0xE8 ? RipTarget(g_call, 5) : g_call;

@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.1.6
+
+### Fixed
+- Endless loading screen or freeze after a cell change with `bUseSPUGenerate=1`: animation updates now always take the game's own single-threaded route. Tested on 1.6.1170 and 1.5.97.
+- Crash at SkyrimSE.exe+BFFEEB, a freeze with busy physics threads, and most likely the crash at +C0C1D4: a mod's contact callback (e.g. AnimationMotionFix) could grow a contact's solver data past its slot. Every contact now reserves that room; a guard covers the rest.
+- AI crash at SkyrimSE.exe+7AF954 (ID 42710 +0x124) or in memmove from it: a game bug where a detection listener adds another to the list being walked. Fixed, also with Enabled=0.
+- Freeze, often on a cell change with fights nearby: an NPC path search could loop for ever on a NaN cost (a game bug). The search now stops after at least 16,384 steps as "no path", also with Enabled=0.
+- Freeze when the physics solver briefly ran short of memory (a Havok bug in the multithreaded step).
+- TimeChangeFix could turn itself off after a long cell load (e.g. with SSE Display Tweaks).
+- Memory corruption with two bodies in one waterfall, and placeable water losing count of its contents.
+- Bodies with soft contacts could swap velocities across threads (a jump or slide).
+- An animation could skip one update the first time Havok ran its behaviour code on two threads.
+- Hardening: constraint add, remove and break callbacks, and two rare end-of-step timing gaps.
+
+### Compatibility
+- `bUseWorldLock=0` under `[HAVOK]` now means single-threaded physics for the session, with a warning.
+- DriverSplit (off by default) also checks the ragdoll root update for other plugins' hooks.
+- Every new fix checks the game's bytes first and stays off, naming the change, if another mod got there first. All new hooks are on call sites or vtable slots.
+
+### Changed
+- The log names the obstacle and the actor once per session when an NPC path cost turns NaN. It changes nothing in game; please send that line if you see it.
+- LogLockWait and its diagnostics are removed.
+
+### Known limits
+- The cause of the NaN path cost is not found yet; the step limit stops the freeze.
+- In very large fights, solver memory use is higher; an island that does not fit SolverBufferMB (8) gets its own block, with no crash. SolverBufferMB=16 avoids it.
+- DriverSplit and ActionsInJobs (off by default) are not fully checked; leave them off.
+- VR, 1.6.640 and 1.7.104 are checked by the game's bytes only, not run in game.
+
 ## 1.1.5
 
 ### Fixed

@@ -6,7 +6,7 @@
 // 896f6d02e465576b6d044b36fd441835aa9c8bf6. Build: pwsh -File build.ps1 -Project mods/MultithreadedPhysicsNG -CommonLibRoot <a checkout
 // of that commit> -CacheRoot <an empty folder>, with Visual Studio 2022 (x64 C++ tools) and vcpkg (VCPKG_ROOT set).
 //
-// Multithreaded Physics NG 1.1.5: the own multithreaded Havok step of Skyrim SE 1.5.97, 1.6.640, 1.6.1170, 1.7.104 and VR 1.4.15 (simulation type 3,
+// Multithreaded Physics NG 1.1.6: the own multithreaded Havok step of Skyrim SE 1.5.97, 1.6.640, 1.6.1170, 1.7.104 and VR 1.4.15 (simulation type 3,
 // which the game contains and uses only when Skyrim.ini sets iSimType=4), switched on without a Skyrim.ini edit, with
 // the repairs it needs.
 // README.md has the ini keys, the sites and the known limits; the sites are checked first (all but 409554 and 389099),
@@ -22,6 +22,8 @@
 //   S  bhkLifoAllocator's vtable (AE 240613) +0x08 blockAlloc and +0x10 blockFree.
 //   P3 FOCollisionListener's vtable (AE 196248) slot 0, contactPointCallback (AE 25816).
 //   G3 the acoustic listener's vtable (AE 196126) and the trap listener's (AE 196406), slots 7 and 8 each.
+//   WP the water phantom shapes' vtables, bhkWaterfall (AE 190253) and bhkPlaceableWater (AE 190249) slots 11 and 12,
+//      bshkAutoWater (AE 204837) slots 8 and 10: their enter and leave run under the listener lock.
 //   CL six Havok functions (AE 61706 to 61711) fire a body's contact listeners, then remove the null slots from its
 //      listener list in place (u16 count at hkpEntity +0x298). Two job threads doing that on one body wrapped the
 //      count to 0xFFFF and shifted 512 KB of physics heap 8 bytes down (a crash in about 4% of mass kills). Each
@@ -34,7 +36,8 @@
 //      the single-threaded step: 61771 and 61708 from an E9 at their start, the other four from their one caller's calls
 //      (AE 62242 and 62243, +0x86, +0x9B, +0xB0 each). The world's compact its listener array in place too. C3 the same
 //      for the entity's deprecated contact fires (AE 61709 to 61711, at their start) and the world's constraint-listener
-//      fires (AE 61769, 61770, at their caller AE 61963 +0xA6, +0xCE) and its impulse-limit-breached fire (AE 61784, at
+//      fires (AE 61769, 61770, at their caller AE 61963 +0xA6, +0xCE; a constraint instance's own broken fire AE 62247 at
+//      +0x99) and its impulse-limit-breached fire (AE 61784, at
 //      its callers AE 62314 +0x8E1, 81098 +0x326, 62372 +0x353, 61815 +0x11D), each checked apart: a difference runs the
 //      single-thread step for the session (Off), as an unlocked listener on a worker could hang or corrupt.
 //   M  the world update's call of the multithreaded step (AE 77851 +0x487 -> 61417): while it runs, F lend the world lock,
@@ -61,7 +64,8 @@
 //   TM bhkMemorySystem::threadInit (AE 79352 +0x2A): mov r8d,8, every Havok thread's hkThreadMemory free-list cap, = ThreadMemoryCap
 //      (8 = stock; not on VR).
 //   KF the Havok product key check (AE 64814) called once per unset flag of its ten callers (cmp checked), no code written: a worker
-//      no longer reads another thread's first check's 0 and skips a solver batch, a MOPP query or an agent.
+//      no longer reads another thread's first check's 0 and skips a solver batch, a MOPP query or an agent. KF2 the same
+//      for hkb's key check (AE 60080) and its one caller's flag (AE 60079 +0x11F), a behaviour graph generate pass.
 //   CP the constraint colouring's one call (AE 81096 +0x92D to 81097; its reads checked): first prefetches the island's
 //      entities and their constraint entries, then makes the call (ColourPrefetch).
 //   JC at M, before each multithreaded step, the largest active island's collide job count (always on; the layout
@@ -69,6 +73,15 @@
 //   TC (wind_fix.cpp, TimeChangeFix, AE only) UpdateTimeManager's call of 77850 (AE 36577 +0xA6) and the world update's
 //      GTM load (77851 +0x1F5): the solver retune reads the GTM the step was sized with. Only with multithreading
 //      installed: at M, 600 steps without the call's TimeStep give the load back its GTM read (a later non-chaining hooker).
+//   AW (every simulation type, Enabled=0 too) the AI listener walk's two listener calls, AE 42710 +0xAD and +0xD2: the
+//      walk keeps an offset, not a pointer, into the listener array across each call (InstallAiWalkFix).
+//   PC (every simulation type, Enabled=0 too) the path smoother search's step call, AE 92993 +0x3A4 (1.5.97 and VR: the
+//      loop function's call, 1.5.97 11210D0 / VR 117DFA0 +0x352, and the search class's vtable slot 2): a search ends as
+//      "no path" after its step cap, so a NaN cost can no longer spin it for ever (InstallPathCap).
+//   PN (every simulation type, Enabled=0 too) the path search edge function's node update call, AE 93007 +0x4C2 (1.7.104
+//      +0x4B9; 1.5.97 11243A0 / VR 1181270 +0x549): log only, the first edge cost that is not finite (InstallPathNanLog).
+//      Read only, for its log: the edge function's tangent call (found by its bytes); for its log and the cap's, the
+//      avoidance manager's global, from its constructor (AE 41661 +0x2A; 1.5.97 6EB740 / VR 712630 +0x2A).
 // At kDataLoaded (the iNumThreads setting exists from the game's Havok init on):
 //   P2 the iNumThreads holder (pointer at AE 409554) +0x10: the worker count the pool is built with at its first step.
 //   DL under type 3: hkpEntity::activate's and deactivate's calls of the dirty-island append (AE 60849 +0x4B, 60850 +0xC6)
@@ -76,6 +89,11 @@
 //      after its flag write (checked apart: a difference leaves them).
 //   DQ under type 3: bhkRigidBody::setActivated's and AE 78680's calls of hkpEntity::deactivate (78088 +0x64, 78680
 //      +0x48) call deactivateAsCriticalOperation (60852) instead (checked apart: a difference leaves them).
+//   RM under type 3: the three reads of hkpEntity+0x13A, the response modifier flags (62249 +0x173, 62252 +0x154, 62253
+//      +0xD9): `or dl,7` in place of the flags, so every contact reserves the schema space of all three modifiers at its
+//      creation and a callback's modifier add nets 0 (checked together: a difference leaves all three).
+//   SG under type 3: the build job's two schema builder calls (81102 +0x1A0, +0x1AC) skip a constraint whose schema
+//      outgrew its slot (checked apart: a difference leaves them). A backstop under RM, for a callback's added point.
 //   SA with multithreading under another Havok memory system (its vtable in a DLL: Engine Fixes'), the solver arena
 //      (solver_arena.cpp): the solver's buffers come from a region of twice SolverBufferMB MB again, reset after each step.
 //   SO under the game's own memory system, the solver overflow route (solver_arena.cpp): the memory system's solver check
@@ -95,12 +113,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <immintrin.h>
+#include <intrin.h>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -111,6 +131,7 @@ void InstallWindFix(const char* log);  // wind_fix.cpp
 void InstallTimeChangeFix(bool on, const char* log);
 std::uintptr_t TimeChangeWatch();
 void InstallSparseSplitFix(std::uintptr_t integrateJob, const char* log);
+void InstallRetryRowFix(std::uintptr_t integrateJob, const char* log);
 std::string InstallSolverArena(std::uintptr_t integrateJob, std::uintptr_t solve, std::uintptr_t systemVtable, int mb, const char* log);  // solver_arena.cpp
 void ResetSolverArena();
 std::string InstallSolverOverflow(std::uintptr_t system, const char* log);
@@ -167,6 +188,7 @@ constexpr Site kLifo{REL::ID(240613), 0, 0x17A6910, 0x1831860};         // S: bh
 constexpr Site kLifoAlloc{REL::ID(79331), 0, 0xDF96A0, 0xE4E6A0}, kLifoFree{REL::ID(79332), 0, 0xDF96F0, 0xE4E6F0};
 constexpr Site kSimType{REL::ID(370080), 0, 0x1DD7C90, 0x1E94F90};     // P1: the iSimType:HAVOK Setting's value
 constexpr Site kSimTypeOut{REL::ID(389099), 0, 0x1E08304, 0x1EC829C};  // the Havok simulation type the init chose
+constexpr Site kWorldLock{REL::ID(389136), 0, 0x1E08520, 0x1EC8400};  // WL: the bUseWorldLock:HAVOK Setting's value (bool)
 constexpr Site kThreads{REL::ID(409554), 0, 0x2F65E78, 0x30BDF58};     // P2: iNumThreads holder pointer
 constexpr Site kMemoryManager{REL::ID(400188), 0, 0x1EBD280, 0x1F81900}, kScrapOf{REL::ID(68088), 0, 0xC01800, 0xC3C680};
 // The driver split's sites; the offsets inside them are kSplitAe's and kSplitSe's.
@@ -188,8 +210,7 @@ constexpr Site kSolverBuffer{REL::ID(389101), 0, 0x1E08578, 0x1EC82A4};  // SB: 
 constexpr Site kMemorySystem{REL::ID(407507), 0, 0x2F51EA0, 0x30A9F30};  // the hkMemorySystem instance; its vtable outside the exe: another memory system (Engine Fixes)
 constexpr Site kMemCap{REL::ID(79352), 0x2A, 0xDF93D7, 0};  // TM: bhkMemorySystem::threadInit's mov r8d,8 = hkThreadMemory's free-list cap (no VR site)
 // BS: AE lea r8d,[rdx+4] (rdx = 6 priorities) is the slot count; on 1.5.97 and VR the thread's constructor gets it in mov edx,10 (VR 16).
-// kBackground holds the thread at +0xB0, whose priority queue (+0x70, VR +0x78) has its queues at +8 and their count at +0x10.
-constexpr Site kSlots{REL::ID(13051), 0x2B4, 0x14751E, 0x157F4F}, kBackground{REL::ID(400332), 0, 0x1EBEB48, 0x1F83228};
+constexpr Site kSlots{REL::ID(13051), 0x2B4, 0x14751E, 0x157F4F};
 constexpr Site kSlots2{REL::ID(13051), 0x1DC, 0x1474C5, 0x157EF5};  // C1: the second queue's mov edx,10 (VR 16) on every game
 // M: the spin lock the physics update holds (1.6.1170 020F7628), checked by the lea rcx,[it] of its lock helper (MoveTo, InitHavok, DetachHavok).
 constexpr Site kSpinLock{REL::ID(400406), 0, 0x1EBF748, 0x1F83E28}, kSpinTaker{REL::ID(13293), 0xA, 0x153060, 0x163AB0};
@@ -212,7 +233,11 @@ constexpr Site kOtherFire[] = {{REL::ID(61709), 0, 0xA8A4C0, 0xAC4EC0}, {REL::ID
 // and the entity's collisionAdded (AE 62242), the same for collisionRemoved (AE 62243); then C3 the world's two
 // constraint-listener fires (u32 count at +0x1E0, AE 61963), which the solver reaches on workers, and its
 // contact-impulse-limit-breached fire (u32 count at +0x270, AE 61784) at its four callers (the solve, the coloured
-// job, the modifier callbacks, AE 61815); vanilla adds no such listener, a mod might.
+// job, the modifier callbacks, AE 61815); vanilla adds no such listener, a mod might. Last C3 the same array's added and
+// removed fires (61766 at AE 61502 and 61504; 61767 at AE 61503 and twice in 61505): the world ops reach them on workers
+// under world+0x128 (the job's command queue, an agent's contact constraint removal), which then takes this lock, as G3.
+// Then C3 a constraint instance's own broken fire (AE 62247 at its setBroken, AE 61963 +0x99, which skips the call at
+// count 0): a breakable breaks in a solve job on a worker, holding no Havok lock.
 struct FireCall {
     Site at, fire;
 };
@@ -227,7 +252,13 @@ constexpr FireCall kFireCalls[] = {{{REL::ID(62242), 0x86, 0xAA39F6, 0xADE3F6}, 
                                    {{REL::ID(62314), 0x8E1, 0xAAACB1, 0xAE56B1}, {REL::ID(61784), 0, 0xA8E0C0, 0xAC8AC0}},
                                    {{REL::ID(81098), 0x326, 0xE5F4D6, 0xEBB726}, {REL::ID(61784), 0, 0xA8E0C0, 0xAC8AC0}},
                                    {{REL::ID(62372), 0x353, 0xAAF073, 0xAE9A73}, {REL::ID(61784), 0, 0xA8E0C0, 0xAC8AC0}},
-                                   {{REL::ID(61815), 0x11D, 0xA90E1D, 0xACB81D}, {REL::ID(61784), 0, 0xA8E0C0, 0xAC8AC0}}};
+                                   {{REL::ID(61815), 0x11D, 0xA90E1D, 0xACB81D}, {REL::ID(61784), 0, 0xA8E0C0, 0xAC8AC0}},
+                                   {{REL::ID(61502), 0x1B, 0xA8032B, 0xABAD2B}, {REL::ID(61766), 0, 0xA8C3B0, 0xAC6DB0}},
+                                   {{REL::ID(61504), 0x2D, 0xA803BD, 0xABADBD}, {REL::ID(61766), 0, 0xA8C3B0, 0xAC6DB0}},
+                                   {{REL::ID(61503), 0x12, 0xA80362, 0xABAD62}, {REL::ID(61767), 0, 0xA8C510, 0xAC6F10}},
+                                   {{REL::ID(61505), 0x33, 0xA80453, 0xABAE53}, {REL::ID(61767), 0, 0xA8C510, 0xAC6F10}},
+                                   {{REL::ID(61505), 0x6A, 0xA8048A, 0xABAE8A}, {REL::ID(61767), 0, 0xA8C510, 0xAC6F10}},
+                                   {{REL::ID(61963), 0x99, 0xA97B69, 0xAD2569}, {REL::ID(62247), 0, 0xAA3F60, 0xADE960}}};
 constexpr Site kHiggsCall{REL::ID(0), 0, 0, 0xDFB722}, kMtCall{REL::ID(77851), 0x487, 0xDA6807, 0xDFB787}, kStepDelta{REL::ID(61410), 0, 0xA7C7F0, 0xAB71F0};
 // JC: the broadphase job's reads that size its collide jobs: lea [island+98h] (+0), lea [island+78h] (+0x11), then
 // mov ebx,[world+160h]; jmp; mov ebx,[world+164h]; mov edi,[track+10h] (+0x2C).
@@ -263,7 +294,11 @@ bool ReadMemory(Addr at, void* out, std::size_t n) {
     if (!VirtualQuery(reinterpret_cast<const void*>(at), &m, sizeof(m)) || m.State != MEM_COMMIT || !(m.Protect & readable) ||
         (m.Protect & PAGE_GUARD) || at + n > reinterpret_cast<Addr>(m.BaseAddress) + m.RegionSize)
         return false;
-    std::memcpy(out, reinterpret_cast<const void*>(at), n);
+    __try {  // a stray decode's target can be freed between the query and the copy (loader threads, kDataLoaded and first load)
+        std::memcpy(out, reinterpret_cast<const void*>(at), n);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
     return true;
 }
 std::string ModuleName(Addr at) {  // the file name of the DLL the code at `at` leads to, else ""
@@ -437,8 +472,8 @@ void* LifoAlloc(void* self, int size) {
 // (as the M4d build's CallbackLock=1, which ran live). Every slot takes integer arguments only.
 using ListenerFn = Addr (*)(Addr, Addr, Addr, Addr);
 CRITICAL_SECTION g_listenerLock;
-ListenerFn g_listener[24];  // 0-4 the slots below; 5-6 F's entries; 7-18 kFireCalls (F, then C3); 19-21 C3's entries; 22-23 c's barrier rows
-bool g_plain[24];           // LG: g_listener[I] is the game's own fire (a stub of it, or the old E8 led to it), no other DLL's hook
+ListenerFn g_listener[36];  // 0-4 the slots below; 5-6 F's entries; 7-24 kFireCalls (F, then C3); 25-27 C3's entries; 28-29 c's barrier rows; 30-35 WP
+bool g_plain[36];           // LG: g_listener[I] is the game's own fire (a stub of it, or the old E8 led to it), no other DLL's hook
 struct WorldLock { volatile LONG owner, count; };  // BSReadWriteLock (bhkWorld + 0xC598 is the world lock) and BSSpinLock
 std::atomic<WorldLock*> g_lent{};  // the world lock the stepping thread holds while M runs, else null
 // c: the stepping hkpWorld while M runs, else 0. Its broadphase's (+0x88) lock (the CRITICAL_SECTION* at +0x28,
@@ -449,39 +484,18 @@ std::atomic<WorldLock*> g_lent{};  // the world lock the stepping thread holds w
 // order listener lock, then this one, never meets the reverse while M runs. A barrier in another world (its enter on a
 // thread that may hold that world's locks) takes nothing: only the stepping world's section is known free of that cycle.
 std::atomic<Addr> g_world{};
-constexpr int kBarrierEnter = 22;  // c: the barrier enter's Locked slot (a mod-added Barrier-type PROJ, DATA type 0x20; none in vanilla)
+constexpr int kBarrierEnter = 28;  // c: the barrier enter's Locked slot (a mod-added Barrier-type PROJ, DATA type 0x20; none in vanilla)
 WorldLock* g_spin = nullptr;       // kSpinLock, once checked
 std::atomic<LONG> g_spinHolder{};  // H2: the stepping thread's own hold while M runs; H3: the exterior step job's holder; else 0
 thread_local bool tl_alone = false;  // B: this thread runs the single-thread step beside another's M: its listeners run unwrapped
-#define MT_NAME "Multithreaded Physics NG 1.1.5"  // the name and version every log line starts with (adjacent literals join)
-// The ini's two log switches, read once at load: the install, OFF, setting and chain lines; the lock's cost line (0 = the
-// counters below are not kept).
-bool g_logStartup = true, g_logLock = false;
-// The lock's cost, under the lock: calls, calls that waited and their wait, logged as one line per 10 s with calls.
-std::uint64_t g_calls, g_waits;
-std::chrono::steady_clock::duration g_waited{};
-std::chrono::steady_clock::time_point g_window = std::chrono::steady_clock::now();
-
-void EnterCounted() {  // LogLockWait=1
-    using clock = std::chrono::steady_clock;
-    if (!TryEnterCriticalSection(&g_listenerLock)) {
-        const auto t = clock::now();
-        EnterCriticalSection(&g_listenerLock);
-        g_waited += clock::now() - t, ++g_waits;
-    }
-    ++g_calls;
-    if (const auto now = clock::now(); now - g_window >= std::chrono::seconds(10)) {
-        SKSE::log::info("listener lock: {} calls, {} waited, {:.2f} ms waiting in {:.1f} s", g_calls, g_waits,
-                        std::chrono::duration<double, std::milli>(g_waited).count(), std::chrono::duration<double>(now - g_window).count());
-        g_calls = g_waits = 0, g_waited = {}, g_window = now;
-    }
-}
+#define MT_NAME "Multithreaded Physics NG 1.1.6"  // the name and version every log line starts with (adjacent literals join)
+// The ini's log switch, read once at load: the install, OFF, setting and chain lines.
+bool g_logStartup = true;
 
 template <int I>
 Addr Locked(Addr a, Addr b, Addr c, Addr d) {
     if (tl_alone) return g_listener[I](a, b, c, d);  // as two worlds stepping at once without MPNG: it may hold the spin
-    if (g_logLock) EnterCounted();
-    else EnterCriticalSection(&g_listenerLock);
+    EnterCriticalSection(&g_listenerLock);
     // c: the barrier enter's overlap query reads the broadphase another island's job may re-sort under this lock. b is the
     // phantom's collidable: its owner (the hkpPhantom) at b + the int8 owner offset at +0x20, the owner's world at +0x10.
     const Addr world = I == kBarrierEnter ? g_world.load() : 0;
@@ -516,6 +530,17 @@ const ListenerSlot kListeners[] = {
     {{REL::ID(196406), 0, 0x15A9270, 0x1620460}, 0x40, {REL::ID(26068), 0, 0x3A8390, 0x3B7F00}, &Locked<4>},  //    slot 8
     {{REL::ID(209899), 0, 0x1676B78, 0x16F9C10}, 0x58, {REL::ID(43716), 0, 0x7327B0, 0x75D210}, &Locked<kBarrierEnter>},  // c BarrierPhantomCallbackShape slot 11 (enter)
     {{REL::ID(209899), 0, 0x1676B78, 0x16F9C10}, 0x60, {REL::ID(43717), 0, 0x7327F0, 0x75D250}, &Locked<kBarrierEnter + 1>},  //   slot 12 (leave)
+    // WP: the water phantom shapes' enter and leave. The waterfall's and the placeable water's run in collide jobs (an
+    // hkpBvShape child, AE 32105/32106 to the tracker add and remove, AE 32097/32098 a plain inc/dec), on several workers
+    // at once with no lock; AutoWater's (AE 32124/32125, the same tracker code) under world+0x128, which then takes this
+    // lock, as G3. Their bodies take only leaf locks (handles, memory, audio, change flags) and queue a task through the
+    // lent world lock; none waits for a job.
+    {{REL::ID(190253), 0, 0x15699B8, 0x15E1730}, 0x58, {REL::ID(32105), 0, 0x4C1EF0, 0x4D2050}, &Locked<30>},  // WP bhkWaterfall slot 11 (enter)
+    {{REL::ID(190253), 0, 0x15699B8, 0x15E1730}, 0x60, {REL::ID(32106), 0, 0x4C1F10, 0x4D2070}, &Locked<31>},  //    slot 12 (leave)
+    {{REL::ID(190249), 0, 0x1569900, 0x15E1678}, 0x58, {REL::ID(32097), 0, 0x4C1C20, 0x4D1D80}, &Locked<32>},  // WP bhkPlaceableWater slot 11
+    {{REL::ID(190249), 0, 0x1569900, 0x15E1678}, 0x60, {REL::ID(32098), 0, 0x4C1C30, 0x4D1D90}, &Locked<33>},  //    slot 12
+    {{REL::ID(204837), 0, 0x1626120, 0x169CFA0}, 0x40, {REL::ID(32124), 0, 0x4C2E80, 0x4D2FE0}, &Locked<34>},  // WP bshkAutoWater slot 8
+    {{REL::ID(204837), 0, 0x1626120, 0x169CFA0}, 0x50, {REL::ID(32125), 0, 0x4C2EC0, 0x4D3020}, &Locked<35>},  //    slot 10
 };
 
 // ---- H1: while a worker holds the world lock on loan, its owner is the worker, so the stepping thread's own take of it
@@ -550,28 +575,8 @@ Addr SpinTake(Addr x, char take) {
 
 // ---- TM: the memory lever. TM raises the free-list cap of every Havok thread's hkThreadMemory (+0x10; stock 8), so
 // fewer blocks pass through the one critical section of the shared bhkThreadMemorySource (hkThreadMemory +8, its lock at
-// +0x10). A worker's thread init sets its cap and source after the router
-// init (G1) returns, so it is read on the stepping thread's step calls, never in Router.
-int g_memCap = 8, g_capNow = 8;  // the ini, 8 to 64; g_capNow what threadInit now holds (8 = stock)
-int g_levSteps = 0;              // multithreaded steps so far, up to the proof line
-
-void MemoryLevers() {
-    if (g_levSteps > 300) return;
-    const auto used = std::min<int>(g_cachesUsed.load(), static_cast<int>(std::size(g_caches)));
-    if (++g_levSteps != 300 || !g_logStartup) return;  // the proof: the cap on the pool workers and on this thread
-    int have = 0;
-    for (int i = 0; i < used; ++i) have += *reinterpret_cast<const std::uint32_t*>(g_caches[i].bytes + 0x10) == static_cast<std::uint32_t>(g_capNow);
-    std::string stepping = "unread";  // AE only: the router's thread cache
-    if (REL::Module::IsAE())
-        if (const auto router = reinterpret_cast<Addr>(TlsGetValue(*reinterpret_cast<const DWORD*>(REL::ID(407383).address()))); router) {
-            if (Read(router + 0x58) != Read(router + 0x70)) {  // the game's threadInit makes the heap (+0x58) the cache (+0x70)
-                SKSE::log::info(MT_NAME ": thread memory cap {}: unused, Havok's heap belongs to another memory system (Engine Fixes bOverrideHavokMemorySystem?)", g_capNow);
-                return;
-            }
-            if (const auto cache = Read(router + 0x70)) stepping = std::to_string(*reinterpret_cast<const std::uint32_t*>(cache + 0x10));
-        }
-    SKSE::log::info(MT_NAME ": thread memory cap {}: {} of {} pool workers, stepping thread {}", g_capNow, have, used, stepping);
-}
+// +0x10).
+int g_memCap = 8;  // the ini, 8 to 64 (8 = stock)
 
 // ---- VR beside HIGGS. Type 3 skips H, where HIGGS runs its pre-step and post-step work (and PLANCK's pre-step
 // callbacks) around the single-thread step D. MtStep, at M, calls whatever H leads to now; the call that reaches D from
@@ -620,13 +625,6 @@ int RunMt(Addr world, Addr queue, Addr pool, float dt) {  // world: the hkpWorld
         SKSE::log::warn(MT_NAME ": time-change fix: off, the time step call no longer reaches it ({})", by.empty() ? std::format("code at {:X}", to) : by);
     }
     const StepEnd end;
-    if (g_tasksQueued && !*g_tasksQueued) return g_stepSt(world, dt);  // C2
-    if (const auto jobs = g_jobCap ? MostIslandJobs(world) : 0; jobs > kJobCap) {  // JC (the layout check passed)
-        static std::atomic_flag said;
-        if (!said.test_and_set() && g_logStartup)
-            SKSE::log::warn(MT_NAME ": island job cap: an island needs {} collide jobs (cap {}, Havok's limit 32767); such steps run single-threaded (first this session)", jobs, kJobCap);
-        return g_stepSt(world, dt);
-    }
     const auto tid = static_cast<LONG>(GetCurrentThreadId());
     // B: another world's step (or a nested one) already runs M: this one runs the single-thread step and touches no global
     if (LONG none = 0; !g_stepper.compare_exchange_strong(none, tid)) {
@@ -637,7 +635,20 @@ int RunMt(Addr world, Addr queue, Addr pool, float dt) {  // world: the hkpWorld
         tl_alone = false;
         return result;
     }
-    MemoryLevers();
+    // C2 and JC run the single-thread step owning g_stepper (g_lent stays null), so a step beside them takes B
+    if (g_tasksQueued && !*g_tasksQueued) {  // C2
+        const auto result = g_stepSt(world, dt);
+        g_stepper = 0;
+        return result;
+    }
+    if (const auto jobs = g_jobCap ? MostIslandJobs(world) : 0; jobs > kJobCap) {  // JC (the layout check passed)
+        static std::atomic_flag said;
+        if (!said.test_and_set() && g_logStartup)
+            SKSE::log::warn(MT_NAME ": island job cap: an island needs {} collide jobs (cap {}, Havok's limit 32767); such steps run single-threaded (first this session)", jobs, kJobCap);
+        const auto result = g_stepSt(world, dt);
+        g_stepper = 0;
+        return result;
+    }
     const auto bhk = *reinterpret_cast<Addr*>(world + 0x430);
     const auto lock = bhk ? reinterpret_cast<WorldLock*>(bhk + 0xC598) : nullptr;
     g_lent = lock && lock->owner == tid ? lock : nullptr;
@@ -645,8 +656,11 @@ int RunMt(Addr world, Addr queue, Addr pool, float dt) {  // world: the hkpWorld
     const bool own = g_spin && g_spin->owner == tid;
     if (own) g_spinHolder = tid;  // H2: the stepping thread's own hold; else H3's holder stays (ExtStep owns it)
     const auto result = g_mtStep(world, queue, pool, dt);
+    EnterCriticalSection(&g_listenerLock);  // P3: a loan still out (Locked<> on any thread) returns before the clear, as in ExtStep
     if (own) g_spinHolder = 0;
-    g_lent = nullptr, g_world = 0, g_stepper = 0;
+    g_lent = nullptr, g_world = 0;
+    LeaveCriticalSection(&g_listenerLock);
+    g_stepper = 0;
     return result;
 }
 // H3: the exterior step job (AE 18870) runs only while the job thread that queued it holds kSpinLock (taken before the
@@ -1040,6 +1054,78 @@ void LockedMark(Addr world, Addr island) {
 constexpr FireCall kDeactivateCalls[] = {{{REL::ID(78088), 0x64, 0xDB36B4, 0xE08634}, {REL::ID(60850), 0, 0xA6C800, 0xAA7200}},
                                          {{REL::ID(78680), 0x48, 0xDDCBC8, 0xE31088}, {REL::ID(60850), 0, 0xA6C800, 0xAA7200}}};
 constexpr Site kDeactivateQueued{REL::ID(60852), 0, 0xA6C930, 0xAA7330};
+// SC: a soft-contact modifier (0x1a) keeps the solver's two velocity blocks in process globals between the contact
+// constraint's slot 19 (62368, saved by 61839) and slot 20 (62369, blended back by 61840); islands step at once on several
+// workers, so one island read another's. Both calls run on one thread in turn: these thunks do what 61839 and 61840 do,
+// with a per-thread copy. Havok's adder has no caller in the game; only a mod that adds the modifier reaches them.
+constexpr FireCall kSoftCalls[] = {{{REL::ID(62368), 0xD4, 0xAAEA04, 0xAE9404}, {REL::ID(61839), 0, 0xA91ED0, 0xACC8D0}},
+                                   {{REL::ID(62369), 0x175, 0xAAEBB5, 0xAE95B5}, {REL::ID(61840), 0, 0xA91F10, 0xACC910}}};
+thread_local float tl_soft[16];
+void SoftSave(Addr, Addr, Addr, const float* a, Addr, const float* b) { std::memcpy(tl_soft, a, 32), std::memcpy(tl_soft + 8, b, 32); }
+void SoftBlend(Addr atom, Addr, Addr, Addr, float* a, Addr, float* b) {  // v = (1 - f) * saved + v * f, f the atom's +0x30
+    const auto f = _mm_set1_ps(*reinterpret_cast<const float*>(atom + 0x30)), g = _mm_sub_ps(_mm_set1_ps(1.0f), f);
+    for (int i = 0; i < 4; ++i) {
+        float* v = (i < 2 ? a : b) + (i & 1) * 4;
+        _mm_storeu_ps(v, _mm_add_ps(_mm_mul_ps(g, _mm_loadu_ps(tl_soft + i * 4)), _mm_mul_ps(_mm_loadu_ps(v), f)));
+    }
+}
+// AR: the behaviour update (63568) samples a graph's pose on the physics step's own job pool (built only under type 3)
+// when its byte argument is set (the update data's +0x2D: Actor::ModifyAnimationUpdateData sets it from
+// bUseSPUGenerate:Animation, default 0, for an actor not in ragdoll); that pool serves one master (one queue, one flag,
+// start semaphores of max count 1), so two animation job threads at once, or one beside a step, lose a start release and
+// wait for ever (a player's 1.5.97 dump: six animation threads; reproduced on 1.1.5 in havokmt/dump-player1/REPRO-1118.md). Its one call (63589 +0x7C) passes 0, the update thread's own sampling (58343),
+// as the game without this mod; the byte picks only the route.
+constexpr FireCall kAnimCall{{REL::ID(63589), 0x7C, 0xAEFCDC, 0xB2AA6C}, {REL::ID(63568), 0, 0xAEC380, 0xB26EE0}};
+using AnimFn = void (*)(Addr, char);
+AnimFn g_anim = nullptr;
+void AnimUpdate(Addr graph, char pool) {  // pool: what the update asked for, never passed on
+    g_anim(graph, 0);
+}
+// SG: the colouring (81097) sizes each constraint's schema slot in a task segment before the job-3 contact callbacks run; a
+// callback that adds a response modifier, a contact point or rolling friction grows the schema after that, and the build
+// job (81102) writes on into the next segment, built by another worker: a corrupt schema, the solver's endless loop.
+// Both builder calls (64787 a contact, 64767 the rest) go through a stub that adds rdi, the segment end (task +0x20,
+// loaded at +0xDD, callee-saved); r9 is the cursor. A schema that would not leave the 0x10 bytes for the job's goto or
+// end marker is not built this step: no bytes, cursor unchanged, as the game's own ignore modifier (64767's case 0x1E).
+// The constraint keeps last step's solver results. Not caught: a callback that reallocates the atoms (the task keeps the
+// old pointer).
+constexpr Site kBuildJob{REL::ID(81102), 0, 0xE5FFD0, 0xEBC220};
+constexpr FireCall kBuildCalls[] = {{{REL::ID(81102), 0x1A0, 0xE60170, 0xEBC3C0}, {REL::ID(64787), 0, 0xB47910, 0xB826F0}},
+                                    {{REL::ID(81102), 0x1AC, 0xE6017C, 0xEBC3CC}, {REL::ID(64767), 0, 0xB425C0, 0xB7D3A0}}};
+constexpr Site kSchemaInfo{REL::ID(61834), 0, 0xA91A90, 0xACC490};  // (atoms, size, info): info[1] the schema size
+// RM: the three reads of hkpEntity+0x13A (contact create, addModifier, removeModifier); 7 reserves 0x1A0 per contact, so a
+// callback's modifier add nets 0 and its schema keeps its slot (havokmt/truefix/PLAN.md).
+constexpr Site kModFlags[] = {{REL::ID(62249), 0x173, 0xAA4383, 0xADED83}, {REL::ID(62252), 0x154, 0xAA4A74, 0xADF474}, {REL::ID(62253), 0xD9, 0xAA4BD9, 0xADF5D9}};
+using BuildFn = void (*)(Addr, Addr, Addr, Addr*);
+BuildFn g_build[2];
+std::atomic_flag g_slotSaid;
+std::uint32_t SchemaNeed(Addr atom, std::uint32_t size) {  // the schema bytes the atoms build now
+    std::uint32_t need = 0;
+    for (std::uint16_t type; (type = *reinterpret_cast<const std::uint16_t*>(atom)) > 0x19;) {  // response modifiers
+        if (type == 0x1E) return need + 0x10;  // ignore: a 0x20-byte header, then taken back (+0x10 here and the margin cover it)
+        need += type == 0x1B || type == 0x1D ? 0x60 : type == 0x1F ? 0xE0 : 0;
+        size = *reinterpret_cast<const std::uint16_t*>(atom + 0x12), atom = Read(atom + 0x18);
+    }
+    alignas(16) std::int32_t info[8]{};
+    if (*reinterpret_cast<const std::uint16_t*>(atom) == 1) {  // a bridge (breakable, malleable, chain): its data's getConstraintInfo
+        const Addr data = Read(atom + 0x10);
+        reinterpret_cast<void (*)(Addr, std::int32_t*)>(Read(Read(data) + 0x90))(data, info);
+    } else
+        reinterpret_cast<void (*)(Addr, std::uint32_t, std::int32_t*)>(At(kSchemaInfo))(atom, size, info);
+    return need + info[1];
+}
+template <int I>  // 0: 64787 (atoms, info, flag, cursor); 1: 64767 (atoms, size, info, cursor)
+void GuardedBuild(Addr atoms, Addr a2, Addr a3, Addr* cursor, Addr end) {
+    if (*cursor + SchemaNeed(atoms, I ? static_cast<std::uint32_t>(a2) : 0) + 0x10 <= end) return g_build[I](atoms, a2, a3, cursor);
+    if (!g_slotSaid.test_and_set() && g_logStartup)
+        SKSE::log::warn(MT_NAME ": slot guard: a constraint's schema outgrew its slot (a contact callback grew it); "
+                        "it was skipped for that step (first this session)");
+}
+Addr SlotStub(Addr guard) {  // sub rsp,38h; mov [rsp+20h],rdi; call [rip+9]; add rsp,38h; ret; guard at +24
+    std::uint8_t stub[32] = {0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0x7C, 0x24, 0x20, 0xFF, 0x15, 0x09, 0, 0, 0, 0x48, 0x83, 0xC4, 0x38, 0xC3};
+    std::memcpy(stub + 24, &guard, sizeof(guard));
+    return reinterpret_cast<Addr>(std::memcpy(g_code.allocate(sizeof(stub)), stub, sizeof(stub)));
+}
 
 // ---- Solver buffer. An island whose solver estimate passes the buffer stopped the game (the stock step retries for
 // ever, the multithreaded step's Havok assert ends the process) until SO. SB: SolverBufferMB, when the size reads 0x400000.
@@ -1099,20 +1185,36 @@ constexpr Site kKeyFlags[] = {{REL::ID(62402), 0x19, 0xAB2C99, 0xAED699}, {REL::
                               {REL::ID(62414), 0x17, 0xAB6F37, 0xAF1937}, {REL::ID(62417), 0x18, 0xAB7978, 0xAF2378},
                               {REL::ID(64742), 0x23, 0xB36393, 0xB71173}, {REL::ID(64744), 0x15, 0xB3A855, 0xB75635},
                               {REL::ID(64808), 0x17, 0xB4B247, 0xB86027}, {REL::ID(67550), 0x17, 0xBE79F7, 0xC228A7}};
+// KF2: hkb's own key check 60080, the same head, and its one caller 60079's cmp [flag],sil (40 38 35 rel32; sil is 0),
+// which skips a behaviour graph generate pass when it reads 0. Behaviour jobs (type 7) run on the Havok workers too.
+constexpr Site kKeyCheck2{REL::ID(60080), 0, 0xA4E460, 0xA88E10};
+constexpr Site kKeyFlag2{REL::ID(60079), 0x11F, 0xA4E0BF, 0xA88A6F};
 std::string g_keyFlags;  // the install line's part
 void PrimeKeyFlags() {  // mov [rsp+8],rbx; mov [rsp+10h],rsi; push rdi; sub rsp,20h; or r9d,-1; mov byte [rcx],0
-    const bool same = Bytes(At(kKeyCheck), "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xEC\x20\x41\x83\xC9\xFF\xC6\x01\x00"sv);
-    auto differ = same ? ""s : Where(kKeyCheck);
+    constexpr auto head = "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xEC\x20\x41\x83\xC9\xFF\xC6\x01\x00"sv;
+    std::string differ;
     int primed = 0;
+    const auto name = [&](const Site& s) { differ += (differ.empty() ? "" : ", ") + Where(s); };
+    const auto prime = [&](const Site& check, Addr flagAt) {
+        auto* flag = reinterpret_cast<std::uint8_t*>(flagAt);
+        if (!*flag) reinterpret_cast<std::int64_t (*)(std::uint8_t*)>(At(check))(flag);
+        primed += *flag != 0;
+    };
+    const bool same = Bytes(At(kKeyCheck), head);
+    if (!same) name(kKeyCheck);
     for (const auto& s : kKeyFlags) {
-        if (const auto at = At(s); same && Bytes(at, "\x80\x3D"sv) && !*reinterpret_cast<const std::uint8_t*>(at + 6)) {
-            auto* flag = reinterpret_cast<std::uint8_t*>(RipTarget(at, 6) + 1);  // the rel32 at +2; the imm8 0 ends the instruction
-            if (!*flag) reinterpret_cast<std::int64_t (*)(std::uint8_t*)>(At(kKeyCheck))(flag);
-            primed += *flag != 0;
-        } else if (same)
-            differ += (differ.empty() ? "" : ", ") + Where(s);
+        if (const auto at = At(s); same && Bytes(at, "\x80\x3D"sv) && !*reinterpret_cast<const std::uint8_t*>(at + 6))
+            prime(kKeyCheck, RipTarget(at, 6) + 1);  // the rel32 at +2; the imm8 0 ends the instruction
+        else if (same)
+            name(s);
     }
-    g_keyFlags = std::format("; key flags primed {}/{}{}", primed, std::size(kKeyFlags), differ.empty() ? "" : " (sites differing: " + differ + ")");
+    if (!Bytes(At(kKeyCheck2), head))
+        name(kKeyCheck2);
+    else if (Bytes(At(kKeyFlag2), "\x40\x38\x35"sv))
+        prime(kKeyCheck2, RipTarget(At(kKeyFlag2), 7));
+    else
+        name(kKeyFlag2);
+    g_keyFlags = std::format("; key flags primed {}/{}{}", primed, std::size(kKeyFlags) + 1, differ.empty() ? "" : " (sites differing: " + differ + ")");
 }
 
 // ---- Install
@@ -1184,7 +1286,7 @@ bool Install() {
                                dll.empty() ? "Another mod"s : dll, d.part, dll.empty() ? "that mod"s : dll, kHelp);
         return false;
     }
-    g_code.create(kScratchSlots * kScratchSlot + 1024);
+    g_code.create(kScratchSlots * kScratchSlot + 2048);
     auto table = reinterpret_cast<Addr>(g_code.allocate(kScratchSlots * kScratchSlot + 16));
     table = (table + 15) & ~Addr{15};  // movaps
     const Addr leas[] = {At(kDecodeALea), decodeB + 0xB};
@@ -1212,8 +1314,8 @@ bool Install() {
     g_lifoFree = reinterpret_cast<LifoFreeFn>(lifoTable.write_vfunc(2, &LifoFree));
     Note("the Havok temp allocator vtable", kLifo, 8, 8, kStep), Note("the Havok temp allocator vtable", kLifo, 0x10, 8, kStep);
     InitializeCriticalSection(&g_listenerLock);
-    for (std::size_t i = 0; i < std::size(kListeners); ++i) {  // P3, G3
-        g_listener[i < 5 ? i : i + 17] = reinterpret_cast<ListenerFn>(REL::Relocation<Addr>(At(kListeners[i].table)).write_vfunc(kListeners[i].offset / 8, kListeners[i].wrapper));
+    for (std::size_t i = 0; i < std::size(kListeners); ++i) {  // P3, G3, c, WP
+        g_listener[i < 5 ? i : i + 23] = reinterpret_cast<ListenerFn>(REL::Relocation<Addr>(At(kListeners[i].table)).write_vfunc(kListeners[i].offset / 8, kListeners[i].wrapper));
         Note("a listener vtable", kListeners[i].table, kListeners[i].offset, 8, kStep);
     }
     if (g_logStartup && Amf(reinterpret_cast<Addr>(g_listener[0]))) SKSE::log::info(MT_NAME ": the contact point listener runs AnimationMotionFix.dll's hook under the listener lock");
@@ -1251,19 +1353,21 @@ bool Install() {
     const ListenerFn call[] = {&Locked<7>, &LockedIf<8, 0x298, Entity>, &LockedIf<9, 0x298, Entity>, &Locked<10>, &LockedIf<11, 0x298, Entity>,
                                &LockedIf<12, 0x298, Entity>, &LockedIf<13, 0x1E0, std::uint32_t>, &LockedIf<14, 0x1E0, std::uint32_t>,
                                &LockedIf<15, 0x270, std::uint32_t>, &LockedIf<16, 0x270, std::uint32_t>, &LockedIf<17, 0x270, std::uint32_t>,
-                               &LockedIf<18, 0x270, std::uint32_t>};
-    for (int i = 0; i < 12; ++i)  // F's checked above; C3's apart: unlocked on a worker, a listener could hang or corrupt
+                               &LockedIf<18, 0x270, std::uint32_t>, &LockedIf<19, 0x1E0, std::uint32_t>, &LockedIf<20, 0x1E0, std::uint32_t>,
+                               &LockedIf<21, 0x1E0, std::uint32_t>, &LockedIf<22, 0x1E0, std::uint32_t>, &LockedIf<23, 0x1E0, std::uint32_t>,
+                               &Locked<24>};
+    for (int i = 0; i < 18; ++i)  // F's checked above; C3's apart: unlocked on a worker, a listener could hang or corrupt
         if (i < 6 || CallOrChain(kFireCalls[i].at, At(kFireCalls[i].fire))) {
             g_listener[7 + i] = reinterpret_cast<ListenerFn>(g_code.write_call<5>(At(kFireCalls[i].at), call[i]));
             g_plain[7 + i] = reinterpret_cast<Addr>(g_listener[7 + i]) == At(kFireCalls[i].fire);
             Note("a contact listener fire call", kFireCalls[i].at, 0, 5, kStep);  // a late E8 is not proven to reach Locked: Off
         } else
             OffAt("a contact listener fire call", kFireCalls[i].at);
-    const ListenerFn other[] = {&LockedIf<19, 0x298, Entity, 0x18>, &LockedIf<20, 0x298, Entity, 0x20>, &LockedIf<21, 0x298, Entity, 0x10>};
+    const ListenerFn other[] = {&LockedIf<25, 0x298, Entity, 0x18>, &LockedIf<26, 0x298, Entity, 0x20>, &LockedIf<27, 0x298, Entity, 0x10>};
     for (int i = 0; i < 3; ++i)  // C3 at the start (5, 4 and 2 callers): push rbx; sub rsp,20h; mov [rsp+38h],rsi
         if (const auto f = At(kOtherFire[i]); Bytes(f, "\x40\x53\x48\x83\xEC\x20\x48\x89\x74\x24\x38"sv)) {
-            g_listener[19 + i] = reinterpret_cast<ListenerFn>(Detour(f, reinterpret_cast<Addr>(other[i])));
-            g_plain[19 + i] = true;
+            g_listener[25 + i] = reinterpret_cast<ListenerFn>(Detour(f, reinterpret_cast<Addr>(other[i])));
+            g_plain[25 + i] = true;
             Note("a contact listener fire function", kOtherFire[i], 0, 5, kStep);
         } else
             OffAt("a contact listener fire function", kOtherFire[i]);
@@ -1365,7 +1469,6 @@ bool Install() {
         } else if (Bytes(cap, "\x41\xB8\x08\x00\x00\x00"sv)) {
             const auto value = static_cast<std::uint32_t>(g_memCap);
             REL::safe_write(cap + 2, &value, 4);
-            g_capNow = g_memCap;
         } else if (g_logStartup)
             SKSE::log::warn(MT_NAME ": thread memory cap is OFF (the rest is on): another mod changed {}", Where(kMemCap));
     }
@@ -1400,14 +1503,6 @@ bool Install() {
 
 // At kDataLoaded: the worker count, then the one install line with the type the game's init chose.
 void SwitchOn() {
-    if (g_logStartup) {  // BS read back: each priority queue's slot table, slots then slots taken so far
-        const Addr thread = Read(At(kBackground)) ? Read(Read(At(kBackground)) + 0xB0) : 0, queue = thread ? Read(thread + (REL::Module::IsVR() ? 0x78 : 0x70)) : 0;
-        std::string line;
-        for (std::uint32_t i = 0; queue && i < *reinterpret_cast<const std::uint32_t*>(queue + 0x10); ++i)
-            if (const auto q = Read(Read(queue + 8) + i * 8), table = q ? Read(q + 0x28) : 0; table)
-                line += std::format(" {}/{}", *reinterpret_cast<const std::uint32_t*>(table), *reinterpret_cast<const std::uint32_t*>(table + 0x10));
-        SKSE::log::info(MT_NAME ": background task slots per priority (slots/taken):{}", line.empty() ? " not built"s : line);
-    }
     auto* holder = reinterpret_cast<std::uint8_t*>(Read(At(kThreads)));
     if (const auto remove = At(kRemoveListener); Hscf(remove)) {  // whichever loaded first, HSCF wrote at its load
         g_hscfRemove = reinterpret_cast<RemoveFn>(remove + 5 + *reinterpret_cast<const std::int32_t*>(remove + 1));
@@ -1431,7 +1526,13 @@ void SwitchOn() {
                         g_simWas, type, "; driver split off" + rest);
         return;
     }
+    // WL: with bUseWorldLock:HAVOK off the game never takes the world lock, so F's loans guard nothing and game threads would
+    // change the world mid-step. A setting not found by its name reads as on (the stock default).
+    if (const auto lock = At(kWorldLock); !*reinterpret_cast<const std::uint8_t*>(lock))
+        if (const auto* name = reinterpret_cast<const char*>(Read(lock + 8)); name && !std::strcmp(name, "bUseWorldLock:HAVOK"))
+            Off("bUseWorldLock:HAVOK is 0 (Skyrim.ini, SkyrimCustom.ini or a mod), so the game takes no world lock", "; set bUseWorldLock=1 under [HAVOK] or remove that line");
     InstallSparseSplitFix(At(kActionsMt), g_logStartup ? MT_NAME : nullptr);  // type 3 only: the integrate job runs in no other
+    InstallRetryRowFix(At(kActionsMt), g_logStartup ? MT_NAME : nullptr);
     Diff dl;  // DL: each call (or another DLL's E8 there, which the thunk then calls)
     for (const auto& c : kMarkCalls) dl.Check(CallOrChain(c.at, At(c.fire)), "a dirty-island call", c.at);
     if (dl.part) {
@@ -1454,6 +1555,50 @@ void SwitchOn() {
             Note("a body's deactivate call", c.at, 0, 5, kWarn);  // bypassed: the stock immediate deactivate
         }
         if (g_logStartup) SKSE::log::info(MT_NAME ": deactivate queue: on");
+    }
+    Diff sg;  // SG: rdi the end and r9 the cursor at both calls, each call (or another DLL's E8 there, which the guard calls)
+    const auto job = At(kBuildJob);
+    sg.Check(Bytes(job + 0xDD, "\x48\x8B\x79\x20"sv) && Bytes(job + 0x113, "\x4C\x8D\x8C\x24\xF0\x00\x00\x00"sv) &&
+                 Bytes(job + 0x192, "\x66\x83\x39\x19\x75\x0F\x41\xB0\x01\x48\x8D\x54\x24\x20"sv) && Bytes(job + 0x1A5, "\xEB\x0A\x4C\x8D\x44\x24\x20"sv),
+             "the build job", kBuildJob, 0xDD);
+    sg.Check(Bytes(At(kSchemaInfo), "\x33\xC0\x49\x89\x48\x10"sv), "the schema size function", kSchemaInfo);
+    for (const auto& c : kBuildCalls) sg.Check(CallOrChain(c.at, At(c.fire)), "a schema build call", c.at);
+    if (sg.part) {
+        if (g_logStartup) SKSE::log::warn(MT_NAME ": slot guard is OFF (the rest is on): another mod changed {}", sg.Said());
+    } else {
+        g_build[0] = reinterpret_cast<BuildFn>(g_code.write_call<5>(At(kBuildCalls[0].at), SlotStub(reinterpret_cast<Addr>(&GuardedBuild<0>))));
+        g_build[1] = reinterpret_cast<BuildFn>(g_code.write_call<5>(At(kBuildCalls[1].at), SlotStub(reinterpret_cast<Addr>(&GuardedBuild<1>))));
+        for (const auto& c : kBuildCalls) Note("a schema build call", c.at, 0, 5, kWarn, true);  // bypassed: the stock unguarded call
+        if (g_logStartup) SKSE::log::info(MT_NAME ": slot guard: on");
+    }
+    Diff rm;  // RM: all three or none
+    for (const auto& s : kModFlags) rm.Check(Bytes(At(s) - 7, "\x0F\xB6\x91\x3A\x01\x00\x00\x0A\x90\x3A\x01\x00\x00"sv), "a modifier reserve read", s);
+    if (rm.part) {
+        if (g_logStartup) SKSE::log::warn(MT_NAME ": modifier reserve is OFF (the rest is on): another mod changed {}", rm.Said());
+    } else {
+        for (const auto& s : kModFlags) REL::safe_write(At(s), "\x80\xCA\x07\x0F\x1F\x00", 6), Note("a modifier reserve read", s, 0, 6, kWarn);
+        if (g_logStartup) SKSE::log::info(MT_NAME ": modifier reserve: on");
+    }
+    Diff sc;  // SC: the game's own calls only (a thunk in place of the call cannot chain); the two functions as 1.6.1170's
+    for (const auto& c : kSoftCalls) sc.Check(CallTo(At(c.at), At(c.fire)), "a soft-contact velocity call", c.at);
+    sc.Check(Bytes(At(kSoftCalls[0].fire), "\x41\x0F\x28\x01\x48\x8B\x44\x24\x30"sv), "the soft-contact save", kSoftCalls[0].fire);
+    sc.Check(Bytes(At(kSoftCalls[1].fire), "\xF3\x0F\x10\x59\x30"sv), "the soft-contact blend", kSoftCalls[1].fire);
+    if (sc.part) {
+        if (g_logStartup) SKSE::log::warn(MT_NAME ": soft-contact velocities per thread is OFF (the rest is on): another mod changed {}", sc.Said());
+    } else {
+        g_code.write_call<5>(At(kSoftCalls[0].at), &SoftSave);
+        g_code.write_call<5>(At(kSoftCalls[1].at), &SoftBlend);
+        for (const auto& c : kSoftCalls) Note("a soft-contact velocity call", c.at, 0, 5, kWarn);  // bypassed: the stock shared globals
+        if (g_logStartup) SKSE::log::info(MT_NAME ": soft-contact velocities per thread: on");
+    }
+    Diff ar;  // AR: the game's call, or another DLL's E8 there, which AnimUpdate calls
+    ar.Check(CallOrChain(kAnimCall.at, At(kAnimCall.fire)), "the behaviour update's call", kAnimCall.at);
+    if (ar.part) {
+        if (g_logStartup) SKSE::log::warn(MT_NAME ": anim route is OFF (the rest is on): another mod changed {}", ar.Said());
+    } else {
+        g_anim = reinterpret_cast<AnimFn>(g_code.write_call<5>(At(kAnimCall.at), &AnimUpdate));
+        Note("the behaviour update's call", kAnimCall.at, 0, 5, kWarn, true);  // bypassed: the stock call, pool route possible
+        if (g_logStartup) SKSE::log::info(MT_NAME ": anim route: on");
     }
     // HS: HSCF pads the solver's counts at the single-thread step's call only (written at its load); the job's call gets the same
     // target with its own arguments: a buffer sized before the padding takes the solver's stock overflow path (temp allocator).
@@ -1509,24 +1654,462 @@ bool CheckTakes() {
 // the three conditions marked "Precision:" (the pre-step never split, each driver once per batch, pool threads that keep
 // their Havok thread memory and run only inside the post-step).
 constexpr std::array<const char*, 1> kSplitSafe{"Precision.dll"};
-// The first DLL but this one with a hook inside the driver update and not on kSplitSafe, else "": an E8 or E9 whose
+// The first DLL but this one with a hook inside the driver update (not on kSplitSafe) or its root delta (AE 63569, also
+// run on the pool; any DLL, as kSplitSafe was verified only in the driver update; this DLL's own C1 call there is skipped), else "": an E8 or E9 whose
 // target, or an FF 15 or FF 25 whose pointer, lies outside the game's image, followed into a DLL. Stock code decodes so
-// once, mid-instruction (+0xE2 on 1.5.97 and VR, +0xE6 on AE), toward no DLL.
+// mid-instruction, toward no DLL: in 63563 once (+0xE2 on 1.5.97 and VR, +0xE6 on AE), in 63569 four to seven times.
 std::string DriverHooker() {
     const auto exe = reinterpret_cast<Addr>(GetModuleHandleW(nullptr)), self = reinterpret_cast<Addr>(&__ImageBase);
     const auto size = reinterpret_cast<const IMAGE_NT_HEADERS64*>(exe + reinterpret_cast<const IMAGE_DOS_HEADER*>(exe)->e_lfanew)->OptionalHeader.SizeOfImage;
-    const auto update = At(kDriverUpdate);
-    DWORD64 base = 0;
-    const auto* fn = RtlLookupFunctionEntry(update, &base, nullptr);
-    for (Addr k = update, end = fn ? base + fn->EndAddress : update; k + 6 <= end; ++k) {
-        const auto* b = reinterpret_cast<const std::uint8_t*>(k);
-        const bool rel = b[0] == 0xE8 || b[0] == 0xE9;
-        if ((!rel && !(b[0] == 0xFF && (b[1] == 0x15 || b[1] == 0x25))) || RipTarget(k, rel ? 5 : 6) - exe < size) continue;
-        if (const Addr m = Follow(k, ReadMemory, ModuleOf); m && m != self)
-            if (auto name = ModuleName(k); !std::ranges::any_of(kSplitSafe, [&](const char* safe) { return !_stricmp(safe, name.c_str()); }))
-                return name;
+    for (const Site* site : {&kDriverUpdate, &kRootDelta}) {
+        const Addr start = At(*site);
+        Addr end = start;  // through the chained entries that follow (AE 63569: five, to +0x705)
+        DWORD64 base = 0;
+        for (const RUNTIME_FUNCTION* fn; (fn = RtlLookupFunctionEntry(end, &base, nullptr)) && base + fn->BeginAddress == end &&
+                                         (end == start || *reinterpret_cast<const std::uint8_t*>(base + fn->UnwindData) >> 3 & UNW_FLAG_CHAININFO);)
+            end = base + fn->EndAddress;
+        for (Addr k = start; k + 6 <= end; ++k) {
+            const auto* b = reinterpret_cast<const std::uint8_t*>(k);
+            const bool rel = b[0] == 0xE8 || b[0] == 0xE9;
+            if ((!rel && !(b[0] == 0xFF && (b[1] == 0x15 || b[1] == 0x25))) || RipTarget(k, rel ? 5 : 6) - exe < size) continue;
+            if (const Addr m = Follow(k, ReadMemory, ModuleOf); m && m != self)
+                if (auto name = ModuleName(k); site != &kDriverUpdate || !std::ranges::any_of(kSplitSafe, [&](const char* safe) { return !_stricmp(safe, name.c_str()); }))
+                    return name;
+        }
     }
     return {};
+}
+
+// ---- AW AI listener walk fix, a game bug in every simulation type, installed at plugin load whatever Enabled says. Each AI
+// update (36592 -> 42703) walks every pending ActorKnowledge's listeners (AE 42710; 1.5.97 718B50, VR 7434F0) with a raw
+// pointer rbx into the listener array (knowledge +0x28 data, +0x38 size; the knowledge is rsi on AE, r14 on 1.5.97 and
+// VR) held across the listener's calls +0x10 and, for a listener it then drops, +0x20. A call that adds a listener to that
+// knowledge (AddListener 7AF100 -> push_back 7AFCF0) can move the array, and the walk reads the freed one: the crash at
+// 42710 +0x124 (1117c), or the wrong listener dropped. Each call now goes through two thunks: before it rbx becomes an
+// offset into the array, after it a pointer into the array as it is then, so a moved array keeps the listener's index and
+// an unmoved one changes nothing (a removal, RemoveListener 7AF2B0 or the walk's own, never moves the array and shifts as in
+// the game). After +0x20 the walk wants the index: AE's `sub rbx,rcx` is dropped (rbx is the offset already); 1.5.97 and VR
+// store the pointer for their erase, which the second thunk does. Call sites inside the walk only, no entry hook.
+constexpr Site kAiWalk{REL::ID(42710), 0xAD, 0x718C00, 0x7435A0}, kAiWalk2{REL::ID(42710), 0xD2, 0x718C28, 0x7435C8};
+SKSE::Trampoline g_aiCode{"MultithreadedPhysicsNG AI walk"};
+void InstallAiWalkFix() {
+    const bool ae = REL::Module::IsAE();
+    const auto stock = ae ? "\x48\x8B\x07\x48\x8B\xD6\x48\x8B\xCF\xFF\x50\x10\x85\xC0\x74\x15\x45\x84\xED\x75\x10\x41\x3B\xC6\x44\x0F\x4F\xF0\x48\x83\xC3\x08"
+                            "\xE9\xAC\x00\x00\x00\x48\x8B\x07\x48\x8B\xD6\x48\x8B\xCF\xFF\x50\x20\x48\x8B\x4E\x28\x48\x2B\xD9"sv
+                          : "\x48\x8B\x07\x49\x8B\xD6\x48\x8B\xCF\xFF\x50\x10\x85\xC0\x74\x18\x45\x84\xE4\x75\x13\x3B\xC6\x0F\x4F\xF0\x48\x83\xC3\x08"
+                            "\x48\x89\x9C\x24\xB0\x00\x00\x00\xEB\x35\x48\x8B\x07\x49\x8B\xD6\x48\x8B\xCF\xFF\x50\x20\x48\x89\x9C\x24\xB8\x00\x00\x00"sv;
+    const Addr at = At(kAiWalk), at2 = At(kAiWalk2);  // the block: the first call's set-up to past the second call
+    if (!Bytes(at, stock)) {
+        Diff d;
+        d.Check(false, "the AI listener walk", kAiWalk);
+        if (g_logStartup) SKSE::log::warn(MT_NAME ": AI listener walk fix is OFF: another mod changed {}", d.Said());
+        return;
+    }
+    const std::uint8_t r = ae ? 0x48 : 0x49;  // REX.W, + B for r14
+    // pre: mov rax,[rdi]; mov rdx,<knowledge>; mov rcx,rdi; sub rbx,[<knowledge>+28h]; ret. post: add rbx,[<knowledge>+28h];
+    // test eax,eax; ret. post2 (1.5.97, VR): add rbx,[r14+28h]; mov [rsp+0C0h],rbx (the walk's [rsp+0B8h]); ret.
+    const std::uint8_t pre[] = {0x48, 0x8B, 0x07, r, 0x8B, 0xD6, 0x48, 0x8B, 0xCF, r, 0x2B, 0x5E, 0x28, 0xC3}, post[] = {r, 0x03, 0x5E, 0x28, 0x85, 0xC0, 0xC3},
+                       post2[] = {0x49, 0x03, 0x5E, 0x28, 0x48, 0x89, 0x9C, 0x24, 0xC0, 0x00, 0x00, 0x00, 0xC3};
+    g_aiCode.create(64);
+    const auto put = [](const std::uint8_t* code, std::size_t n) { return reinterpret_cast<Addr>(std::memcpy(g_aiCode.allocate(n), code, n)); };
+    const auto call = [](std::uint8_t* p, Addr from, Addr to) {
+        const auto rel = static_cast<std::int32_t>(to - (from + 5));
+        p[0] = 0xE8, std::memcpy(p + 1, &rel, 4);
+    };
+    // call pre; call [rax+10h]; call post; nop. Then call pre; call [rax+20h]; AE: mov rcx,[rsi+28h], 1.5.97 and VR: call
+    // post2; a 7-byte nop.
+    std::uint8_t one[14] = {0, 0, 0, 0, 0, 0xFF, 0x50, 0x10, 0, 0, 0, 0, 0, 0x90}, two[20] = {0, 0, 0, 0, 0, 0xFF, 0x50, 0x20, 0x48, 0x8B, 0x4E, 0x28};
+    const Addr toPre = put(pre, sizeof(pre));
+    call(one, at, toPre), call(one + 8, at + 8, put(post, sizeof(post))), call(two, at2, toPre);
+    if (!ae) call(two + 8, at2 + 8, put(post2, sizeof(post2)));
+    std::memcpy(two + (ae ? 12 : 13), "\x0F\x1F\x80\x00\x00\x00\x00", 7);
+    REL::safe_write(at, one, sizeof(one)), REL::safe_write(at2, two, ae ? 19 : 20);
+    Note("the AI listener walk", kAiWalk, 0, 5, kWarn), Note("the AI listener walk", kAiWalk2, 0, 5, kWarn);
+    // The other half of each pre/post pair (call post; AE's second: mov rcx,[rsi+28h], 1.5.97 and VR: call post2).
+    Note("the AI listener walk", kAiWalk, 8, 5, kWarn), Note("the AI listener walk", kAiWalk2, 8, 5, kWarn);
+    if (g_logStartup) SKSE::log::info(MT_NAME ": AI listener walk fix: on");
+}
+
+// ---- PC path search cap, a game bug in every simulation type, installed at plugin load whatever Enabled says. The path
+// smoother's A* search (BSPathSmootherPOVSearch, a stack local of the smoothing driver, AE 1.6.1170 11A2BB0) runs
+// `do done = step(S); while (!done)` (AE 92993 +0x3A4, the step's only call on this path) until the goal is popped or
+// its open list (20 buckets, S+0x78..0x110) is empty. The step's node update (1.6.1170 121FECF, `comiss; jb`) takes a
+// NaN cost as an improvement, so a node on a cycle of 3 or more is queued again each time it is generated: with the goal
+// out of reach the search never ends, the thread spins and a coc waits behind it for good (hang-path, 2 Dec). After
+// cap = 32 x (2 x candidates + 4) steps of one search, at least 16384 (a node per candidate side; the candidates: the six
+// lists S+0x220..0x2C0, count +0x18), the hook nulls the current (S+0x120) and best (S+0x118) node and ends the loop: the
+// game's own exit for a search that never had a node, "no smoothed path", with no parent walk (NaN re-parenting can
+// leave a cycle there). Every caller takes it as a failed smoothing without retrying the search (11A27E0, 11A2940,
+// 11A2A80 return it; their callers fail the path builder, and 11E9F10's pass loop is bounded), and the search's teardown
+// frees its node pool (S+8, every node, AE 1220900) and lists whatever the open list holds. 1.5.97 and VR inline the step
+// in a loop function (1.5.97 1126B60, VR 1183A30): there its call (1.5.97 11210D0 +0x352, VR 117DFA0 +0x352) marks the
+// search, and the class's vtable slot 2, the goal test the loop calls once per step, counts it and at the cap nulls
+// S+0x120 and answers "goal", so the loop returns that null node: the same exit. A call site and a vtable slot, no entry
+// hook. The first cap of a session logs the search's state, the evidence for the NaN's source.
+constexpr Site kPathSearch{REL::ID(92993), 0, 0x11210D0, 0x117DFA0};   // AE: the loop calling the step; 1.5.97, VR: the loop function's caller
+constexpr Site kPathLoop{REL::ID(92993), 0, 0x1126B60, 0x1183A30};     // 1.5.97, VR: the loop function
+constexpr Site kPathGoal{REL::ID(246841), 0x10, 0x1801990, 0x18B1FA8};  // 1.5.97, VR: BSPathSmootherPOVSearch vtable slot 2
+constexpr Site kPathGoalFn{REL::ID(92995), 0, 0x11216B0, 0x117E580};   // the goal test there
+SKSE::Trampoline g_pathCode{"MultithreadedPhysicsNG path cap"};
+bool (*g_pathStep)(std::byte*) = nullptr;
+std::byte* (*g_pathLoop)(std::byte*) = nullptr;
+bool (*g_pathGoal)(std::byte*, std::byte*) = nullptr;
+thread_local std::uint32_t tl_pathSteps = 0;      // the running search's steps
+thread_local std::byte* tl_pathSearch = nullptr;  // 1.5.97, VR: the search the marked loop runs
+
+// The one match of S inside the function starting at fn (its .pdata entry), else 0 (none, or two or more).
+template <SKSE::stl::nttp::string S>
+Addr FindOnce(Addr fn) {
+    DWORD64 base = 0;
+    const auto* e = RtlLookupFunctionEntry(fn, &base, nullptr);
+    if (!e || base + e->BeginAddress != fn) return 0;
+    Addr hit = 0;
+    for (Addr a = fn; a < base + e->EndAddress; ++a)
+        if (Match<S>(a) && std::exchange(hit, a)) return 0;
+    return hit;
+}
+
+std::uint64_t PathCap(const std::byte* s) {
+    std::uint64_t n = 0;
+    for (std::ptrdiff_t list = 0x238; list <= 0x2D8; list += 0x20) n += *reinterpret_cast<const std::uint32_t*>(s + list);
+    return std::max<std::uint64_t>(16384, 32 * (2 * n + 4));
+}
+
+struct PathEvidence {  // what the cap's log line shows, read under __try
+    struct Obstacle {
+        std::int32_t type;
+        float x, y, z, r;
+    };
+    bool whole = false;  // every read passed
+    float g = 0, h = 0, minG = INFINITY, maxG = -INFINITY, start[3]{}, goal[3]{}, radius = 0;
+    std::uint32_t buckets[20]{}, nanG = 0, infG = 0, nanH = 0, infH = 0, lists[6]{}, obstacles = 0, bad = 0, shown = 0;
+    Obstacle first[16]{};
+};
+float F(const std::byte* p, std::ptrdiff_t off) { return *reinterpret_cast<const float*>(p + off); }
+const std::byte* P(const std::byte* p, std::ptrdiff_t off) { return *reinterpret_cast<const std::byte* const*>(p + off); }
+void ReadPathEvidence(const std::byte* s, const std::byte* node, PathEvidence& e) {
+    __try {
+        if (node) e.g = F(node, 0), e.h = F(node, 4);
+        for (int b = 0; b < 20; ++b)  // a bucket's nodes: next +0x90; 4096 at most (a cycle)
+            for (const std::byte* n = P(s, 0x78 + 8 * b); n && e.buckets[b] < 4096; n = P(n, 0x90), ++e.buckets[b]) {
+                const float g = F(n, 0), h = F(n, 4);
+                e.nanG += g != g, e.infG += std::isinf(g), e.nanH += h != h, e.infH += std::isinf(h);
+                if (std::isfinite(g)) e.minG = std::min(e.minG, g), e.maxG = std::max(e.maxG, g);
+            }
+        for (int i = 0; i < 3; ++i) e.start[i] = F(s, 0x1C0 + 4 * i), e.goal[i] = F(s, 0x1E0 + 4 * i);
+        for (int i = 0; i < 6; ++i) e.lists[i] = *reinterpret_cast<const std::uint32_t*>(s + 0x238 + 0x20 * i);
+        if (const auto* request = P(s, 0x1A8)) e.radius = F(request, 0xC0);
+        e.obstacles = e.lists[2];  // the list at S+0x260 (data +0x268): the obstacles a crossing is costed against
+        for (std::uint32_t i = 0; i < e.obstacles && i < 4096; ++i) {
+            const std::byte* o = P(P(s, 0x268), 8 * i);
+            if (!o) continue;
+            const PathEvidence::Obstacle v{*reinterpret_cast<const std::int32_t*>(o), F(o, 4), F(o, 8), F(o, 0xC), F(o, 0x10)};
+            e.bad += !(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.r));
+            if (e.shown < 16) e.first[e.shown++] = v;
+        }
+        e.whole = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// The avoidance manager, read only by both logs. The MovementAvoidanceManager's constructor (1.6.1170 780670): its
+// mov [rip+X],rax at +0x2A stores the manager (1.6.1170 DAT_1431A5DC8): an array at +0x18 (count u32 at +0x28) of 0x2C-byte entries, position +0, formID +0x20
+// (ActorState vfunc 1), radius +0x24, copied from each high actor's data.location (1.6.1170 7817F0).
+constexpr Site kAvoidance{REL::ID(41661), 0, 0x6EB740, 0x712630};
+const std::byte* const* g_avoidance = nullptr;  // the manager's global (InstallPathCap), null when its bytes differ
+struct Listed {  // a non-finite request+0x98 entry (type +0x20, radius +0x18), inside-circle point or avoidance manager actor
+    std::uint32_t index;
+    PathEvidence::Obstacle o, parent;  // a manager actor: o.type is its formID
+};
+struct MoverScan {
+    bool read = false;
+    std::uint32_t movers = 0, bad = 0, shown = 0;
+    Listed mover[8];
+};
+// The manager's actors whose position or radius is not finite, read without its lock (a stale buffer reads as garbage or
+// faults, and only the log sees it).
+void ReadMovers(MoverScan& m) {
+    __try {
+        const auto* a = *g_avoidance;
+        m.movers = a ? *reinterpret_cast<const std::uint32_t*>(a + 0x28) : 0;
+        for (std::uint32_t i = 0; i < m.movers && i < 4096; ++i) {
+            const auto* p = P(a, 0x18) + 0x2C * i;
+            const PathEvidence::Obstacle v{*reinterpret_cast<const std::int32_t*>(p + 0x20), F(p, 0), F(p, 4), F(p, 8), F(p, 0x24)};
+            if (!(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.r)) && ++m.bad <= 8) m.mover[m.shown++] = {i, v, {}};
+        }
+        m.read = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+// One warn line after the cap's or the NaN log's first line: the manager's actors whose position or radius is not
+// finite (at most 8), each with the formID the manager holds.
+void LogMovers(const char* what) {
+    MoverScan m;
+    if (g_avoidance) ReadMovers(m);
+    auto text = !g_avoidance ? "not found on this game"s
+                             : std::format("{} actors, {} with a position or radius not finite{}", m.movers, m.bad, m.read ? "" : " (a read failed: the rest is unread)");
+    for (std::uint32_t i = 0; i < m.shown; ++i) {
+        const auto& o = m.mover[i].o;
+        text += std::format("{} {:08X} ({:g}, {:g}, {:g}) r {:g}", i ? ";" : ":", static_cast<std::uint32_t>(o.type), o.x, o.y, o.z, o.r);
+    }
+    SKSE::log::warn(MT_NAME ": {}: avoidance manager: {}", what, text);
+}
+
+void PathEnd() {
+    tl_pathSteps = 0;
+}
+
+// After a step that did not end the search: true when this search reached its cap, after nulling its current and best
+// node (the stock no-node exit) and, the first time in the session, logging its state and the avoidance manager's
+// actors that are not finite.
+bool PathCapped(std::byte* s, const std::byte* node) {
+    const auto cap = PathCap(s);
+    if (++tl_pathSteps < cap) return false;
+    if (static std::atomic<bool> logged{false}; !logged.exchange(true)) {
+        PathEvidence e;
+        ReadPathEvidence(s, node, e);
+        std::string buckets, first;
+        for (int b = 0; b < 20; ++b)
+            if (e.buckets[b]) buckets += std::format(" {}:{}", b, e.buckets[b]);
+        for (std::uint32_t i = 0; i < e.shown; ++i)
+            first += std::format(" [{} ({:g}, {:g}, {:g}) r {:g}]", e.first[i].type, e.first[i].x, e.first[i].y, e.first[i].z, e.first[i].r);
+        SKSE::log::warn(MT_NAME ": path search cap: a path search ended as \"no path\" after {} steps (cap {}){}. Current node g {:g} h {:g}; open list "
+                        "nodes by bucket{}; g NaN {} Inf {}, h NaN {} Inf {}, finite g {:g} to {:g}; start ({:g}, {:g}, {:g}), goal ({:g}, {:g}, {:g}), "
+                        "agent radius {:g}; candidates per list {} {} {} {} {} {}; obstacles {}, {} not finite, the first:{}",
+                        tl_pathSteps, cap, e.whole ? "" : " (a read failed: the rest is unread)", e.g, e.h, buckets.empty() ? " none" : buckets, e.nanG,
+                        e.infG, e.nanH, e.infH, e.minG, e.maxG, e.start[0], e.start[1], e.start[2], e.goal[0], e.goal[1], e.goal[2], e.radius, e.lists[0],
+                        e.lists[1], e.lists[2], e.lists[3], e.lists[4], e.lists[5], e.obstacles, e.bad, first.empty() ? " none" : first);
+        LogMovers("path search cap");
+    }
+    tl_pathSteps = 0;
+    *reinterpret_cast<void**>(s + 0x120) = nullptr, *reinterpret_cast<void**>(s + 0x118) = nullptr;
+    return true;
+}
+bool PathStep(std::byte* s) {  // AE: the loop's step call
+    if (g_pathStep(s)) return PathEnd(), true;
+    return PathCapped(s, *reinterpret_cast<std::byte**>(s + 0x120));
+}
+std::byte* PathLoop(std::byte* s) {  // 1.5.97, VR: the loop function's call
+    tl_pathSearch = s, tl_pathSteps = 0;
+    const auto node = g_pathLoop(s);
+    tl_pathSearch = nullptr;
+    PathEnd();
+    return node;
+}
+bool PathGoal(std::byte* s, std::byte* node) {  // 1.5.97, VR: the goal test, vtable slot 2 (every search of the class)
+    return g_pathGoal(s, node) || (s == tl_pathSearch && PathCapped(s, node));
+}
+
+void InstallPathCap() {
+    // The avoidance manager's global for both logs, read only. Its constructor: mov rdi,rcx; lea rax,[rcx+8]; xor ecx,ecx;
+    // test rax,rax; je; add rax,-8; mov [manager],rax.
+    if (const Addr c = At(kAvoidance) + 0x18; Match<"48 8B F9 48 8D 41 08 33 C9 48 85 C0 74 0D 48 83 C0 F8 48 89 05">(c))
+        g_avoidance = reinterpret_cast<const std::byte* const*>(RipTarget(c + 0x12, 7));
+    const bool ae = REL::Module::IsAE();
+    const Addr fn = At(kPathSearch);
+    Diff d;
+    Addr call = 0;
+    if (ae) {  // mov [r14+120h],r8; mov [r14+118h],r8; mov ebx,r15d; mov rcx,r14; call step; movzx edi,al; cmp [r14+1A0h],0; je; inc ebx; cmp ebx,32h
+        if (const Addr at = FindOnce<"4D 89 86 20 01 00 00 4D 89 86 18 01 00 00 41 8B DF 49 8B CE E8 ?? ?? ?? ?? 0F B6 F8 41 80 BE A0 01 00 00 00 74 ?? FF C3 83 FB 32">(fn))
+            call = at + 0x14;
+        d.Check(call && !ModuleOf(RipTarget(call, 5)), "the path search's step call", kPathSearch, call ? call - fn : 0x3A4);
+    } else {  // mov rcx,rdi; call loop; test rax,rax; je; mov bl,1; jmp; xor bl,bl; mov rax,[rdi+118h]
+        if (const Addr at = FindOnce<"48 8B CF E8 ?? ?? ?? ?? 48 85 C0 74 04 B3 01 EB 09 32 DB 48 8B 87 18 01 00 00">(fn)) call = at + 3;
+        d.Check(call && RipTarget(call, 5) == At(kPathLoop), "the path search's loop call", kPathSearch, call ? call - fn : 0x352);
+        // The loop: mov [rbx+120h],rax; mov [rbx+118h],rax; nop; mov rax,[rbx]; mov rcx,rbx; mov rdx,[rbx+120h]; call [rax+10h];
+        // test al,al; je; mov rax,[rbx+120h]; mov [rbx+118h],rax; mov dil,1; cmp [rbx+1A0h],r14b
+        d.Check(FindOnce<"48 89 83 20 01 00 00 48 89 83 18 01 00 00 66 0F 1F 44 00 00 48 8B 03 48 8B CB 48 8B 93 20 01 00 00 FF 50 10 84 C0 74 ?? 48 8B 83 20 01 00 00 "
+                         "48 89 83 18 01 00 00 40 B7 01 44 38 B3 A0 01 00 00">(At(kPathLoop)) != 0,
+                "the path search loop", kPathLoop, 0x3C);
+        d.Check(Read(At(kPathGoal)) == At(kPathGoalFn), "the path search's goal test", kPathGoal, 0, true);
+        d.Check(Bytes(At(kPathGoalFn), "\x48\x8B\x4A\x08\x83\x39\x03"sv), "the path search's goal test", kPathGoalFn);  // mov rcx,[rdx+8]; cmp dword [rcx],3
+    }
+    if (d.part) {
+        if (g_logStartup) SKSE::log::warn(MT_NAME ": path search cap is OFF: another mod changed {}", d.Said());
+        return;
+    }
+    g_pathCode.create(64);
+    if (ae) {
+        g_pathStep = reinterpret_cast<decltype(g_pathStep)>(g_pathCode.write_call<5>(call, &PathStep));
+    } else {
+        g_pathLoop = reinterpret_cast<decltype(g_pathLoop)>(g_pathCode.write_call<5>(call, &PathLoop));
+        g_pathGoal = reinterpret_cast<decltype(g_pathGoal)>(At(kPathGoalFn));
+        const auto goal = reinterpret_cast<Addr>(&PathGoal);
+        REL::safe_write(At(kPathGoal), &goal, sizeof(goal));
+        Note("the path search's goal test", kPathGoal, 0, 8, kWarn);
+    }
+    Note("the path search's call", kPathSearch, call - fn, 5, kWarn);
+    if (g_logStartup) SKSE::log::info(MT_NAME ": path search cap: on");
+}
+
+// ---- PN path NaN log, beside the cap and like it installed at plugin load whatever Enabled says. Log only: the NaN's
+// source is not known, so nothing is changed (the maintainer, 2 Dec: no guard or fix to the NaN in the release, just the
+// log; the cap is the freeze fix). The search's edge function (AE 93007, 1.6.1170 121E500) costs a candidate edge,
+// g = turn * parent obstacle weight + parent g + (crossing + ray) * child obstacle weight, and passes it to the node
+// update (1.6.1170 121FE10), its only call there, whose test `comiss; jb` takes a NaN as lower, which is what spins the
+// search. The hook on that call passes every g on to the update unchanged and returns its answer. The first g of a
+// session that is not finite logs the edge's parts, where both obstacles came from, the search's ends, the request's
+// obstacle entries and inside-circle points that are not finite, and the avoidance manager's actors whose position or
+// radius is not finite (nan-source/RESULT.md ranks those first as the NaN's source); later ones are counted.
+constexpr Site kPathEdge{REL::ID(93007), 0, 0x11243A0, 0x1181270};  // the edge function
+SKSE::Trampoline g_pathNanCode{"MultithreadedPhysicsNG path NaN log"};
+int (*g_pathUpdate)(std::byte*, const std::byte*, float, void* const*, std::byte**) = nullptr;
+Addr g_pathUpdateCall = 0;
+std::ptrdiff_t g_edgeParent = 0, g_edgeFrame = 0;  // from the update's context: the parent node's slot, the edge function's rbp
+std::uint8_t g_edgeCross = 0, g_edgeRay = 0;       // the crossing and ray costs, from the edge function's rsp at the call
+std::int8_t g_edgeExit = 0, g_edgeArrival = 0;     // the tangent call's two output points (1.6.1170 121EC20), from its rbp
+bool g_edgeTangents = false;                       // that call's bytes were found
+
+struct NodeOrigin {  // the candidate list S+0x220+0x20*list holding an obstacle (-1: none) and its index there
+    std::int32_t list = -1, index = -1, entry = -1, entryType = -1;  // S+0x260: the request+0x98 entry at the same position
+    PathEvidence::Obstacle parent{-1, NAN, NAN, NAN, NAN};           // S+0x2C0: the obstacle the inside-circle point is in (+0x40)
+};
+struct EdgeEvidence {  // what the first non-finite g's log lines show, read under __try
+    bool whole = false, frame = false;  // every read passed; called from the game's call, so the frame is the edge function's
+    bool listsRead = false;
+    float parentG = NAN, cross = NAN, ray = NAN, point[3]{NAN, NAN, NAN}, exit[3]{NAN, NAN, NAN}, arrival[3]{NAN, NAN, NAN}, start[3]{}, goal[3]{}, radius = 0;
+    PathEvidence::Obstacle from{-1, NAN, NAN, NAN, NAN}, to{-1, NAN, NAN, NAN, NAN};
+    NodeOrigin fromOrigin, toOrigin;
+    float fromWeight = NAN, toWeight = NAN;
+    std::int32_t side = -1;
+    std::uint32_t entries = 0, badEntries = 0, inside = 0, badInside = 0, shownEntries = 0, shownInside = 0;
+    Listed entry[8], insidePoint[8];
+};
+std::uint32_t U(const std::byte* p, std::ptrdiff_t off) { return *reinterpret_cast<const std::uint32_t*>(p + off); }
+bool Finite(const PathEvidence::Obstacle& o) { return std::isfinite(o.x) && std::isfinite(o.y) && std::isfinite(o.z) && std::isfinite(o.r); }
+PathEvidence::Obstacle ObstacleAt(const std::byte* o) {
+    return o ? PathEvidence::Obstacle{*reinterpret_cast<const std::int32_t*>(o), F(o, 4), F(o, 8), F(o, 0xC), F(o, 0x10)} : PathEvidence::Obstacle{-1, NAN, NAN, NAN, NAN};
+}
+// Which list holds obstacle o (no __try of its own: called under ReadEdgeEvidence's): S+0x260 (data +0x268, count +0x278)
+// the request's obstacles and the static ones, S+0x280 and S+0x2A0 the navmesh's, S+0x2C0 the inside-circle points.
+void FindOrigin(const std::byte* s, const std::byte* o, NodeOrigin& r) {
+    for (int list = 2; list < 6 && r.list < 0; ++list)
+        for (std::uint32_t i = 0, n = U(s, 0x238 + 0x20 * list); i < n && i < 4096; ++i)
+            if (P(P(s, 0x228 + 0x20 * list), 8 * i) == o) {
+                r.list = list, r.index = static_cast<std::int32_t>(i);
+                break;
+            }
+    const auto* request = P(s, 0x1A8);  // request+0x98: data +0, count +0x10, 0x24-byte entries
+    if (const auto* a = r.list == 2 && request ? P(request, 0x98) : nullptr)
+        for (std::uint32_t i = 0, n = U(a, 0x10); i < n && i < 4096; ++i)
+            if (const auto* e = P(a, 0) + 0x24 * i; !std::memcmp(e, o + 4, 12)) {
+                r.entry = static_cast<std::int32_t>(i), r.entryType = *reinterpret_cast<const std::int32_t*>(e + 0x20);
+                break;
+            }
+    if (r.list == 5) r.parent = ObstacleAt(P(o, 0x40));
+}
+void ReadEdgeEvidence(const std::byte* s, void* const* ctx, const Addr* ret, EdgeEvidence& e) {
+    __try {
+        const auto* to = static_cast<const std::byte*>(ctx[1]);  // {child obstacle, side}
+        e.to = ObstacleAt(P(to, 0)), e.toWeight = F(P(to, 0), 0x30), e.side = *reinterpret_cast<const std::int32_t*>(to + 8);
+        for (int i = 0; i < 3; ++i) e.start[i] = F(s, 0x1C0 + 4 * i), e.goal[i] = F(s, 0x1E0 + 4 * i);
+        if (const auto* request = P(s, 0x1A8)) e.radius = F(request, 0xC0);
+        if ((e.frame = *ret == g_pathUpdateCall + 5)) {  // else another DLL's hook called on: its frame, not the edge function's
+            const auto* rsp = reinterpret_cast<const std::byte*>(ret + 1);
+            e.cross = F(rsp, g_edgeCross), e.ray = F(rsp, g_edgeRay);
+            const auto* parent = P(reinterpret_cast<const std::byte*>(ctx), g_edgeParent);
+            e.parentG = F(parent, 0);
+            for (int i = 0; i < 3; ++i) e.point[i] = F(parent, 0x68 + 4 * i);
+            e.from = ObstacleAt(P(parent, 8)), e.fromWeight = F(P(parent, 8), 0x30);
+            if (const auto* rbp = reinterpret_cast<const std::byte*>(ctx) - g_edgeFrame; g_edgeTangents)
+                for (int i = 0; i < 3; ++i) e.exit[i] = F(rbp, g_edgeExit + 4 * i), e.arrival[i] = F(rbp, g_edgeArrival + 4 * i);
+            FindOrigin(s, P(parent, 8), e.fromOrigin);
+        }
+        FindOrigin(s, P(to, 0), e.toOrigin);
+        e.whole = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+// The request+0x98 entries and the inside-circle points (S+0x2C8, count S+0x2D8) whose position or radius is not finite.
+void ReadEdgeLists(const std::byte* s, EdgeEvidence& e) {
+    __try {
+        if (const auto* request = P(s, 0x1A8); const auto* a = request ? P(request, 0x98) : nullptr) {
+            e.entries = U(a, 0x10);
+            for (std::uint32_t i = 0; i < e.entries && i < 4096; ++i) {
+                const auto* p = P(a, 0) + 0x24 * i;
+                const PathEvidence::Obstacle v{*reinterpret_cast<const std::int32_t*>(p + 0x20), F(p, 0), F(p, 4), F(p, 8), F(p, 0x18)};
+                if (!Finite(v) && ++e.badEntries <= 8) e.entry[e.shownEntries++] = {i, v, {}};
+            }
+        }
+        e.inside = U(s, 0x2D8);
+        for (std::uint32_t i = 0; i < e.inside && i < 4096; ++i)
+            if (const auto* o = P(P(s, 0x2C8), 8 * i); o && !Finite(ObstacleAt(o)) && ++e.badInside <= 8)
+                e.insidePoint[e.shownInside++] = {i, ObstacleAt(o), ObstacleAt(P(o, 0x40))};
+        e.listsRead = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+std::string ObstacleText(const PathEvidence::Obstacle& o) { return std::format("[{} ({:g}, {:g}, {:g}) r {:g}]", o.type, o.x, o.y, o.z, o.r); }
+std::string OriginText(const PathEvidence::Obstacle& o, const NodeOrigin& r) {
+    if (o.type == 2 || o.type == 3) return o.type == 2 ? "the start" : "the goal";
+    switch (r.list) {
+    case 2:
+        return r.entry < 0 ? std::format("S+0x260 #{}, no request+0x98 entry at its position: static", r.index)
+                           : std::format("S+0x260 #{}, request+0x98 #{} type {}", r.index, r.entry, r.entryType);
+    case 3:
+    case 4: return std::format("navmesh, S+0x{:X} #{}", 0x220 + 0x20 * r.list, r.index);
+    case 5: return std::format("inside-circle list S+0x2C0 #{}, in {}", r.index, ObstacleText(r.parent));
+    default: return "in no candidate list";
+    }
+}
+std::string PointText(const float* p) { return std::format("({:g}, {:g}, {:g})", p[0], p[1], p[2]); }
+
+int PathUpdate(std::byte* s, const std::byte* key, float g, void* const* ctx, std::byte** node) {
+    if (std::isfinite(g)) return g_pathUpdate(s, key, g, ctx, node);
+    static std::atomic<std::uint32_t> seen{0};
+    static std::atomic<std::uint64_t> said{0};  // when the count was last logged
+    const auto n = seen.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto now = GetTickCount64();
+    if (n == 1) {
+        said = now;
+        auto e = std::make_unique<EdgeEvidence>();
+        ReadEdgeEvidence(s, ctx, static_cast<const Addr*>(_AddressOfReturnAddress()), *e);
+        ReadEdgeLists(s, *e);
+        // The turn term is what is left of g: when g's other parts are finite, the turn made it so.
+        SKSE::log::warn(MT_NAME ": path NaN seen: a path edge cost g that is not finite ({:g}; the stock update runs; later ones are counted){}{}. Parent g "
+                        "{:g}, turn term {:g} (parent obstacle weight {:g}), crossing cost {:g}, ray cost {:g}, child obstacle weight {:g}; parent obstacle {} "
+                        "({}), its tangent point {}; child obstacle {} ({}) side {}; tangent exit point {}, arrival point {}{}; start {}, goal {}, agent radius {:g}",
+                        g, e->whole ? "" : " (a read failed: the rest is unread)", e->frame ? "" : " (called through another DLL's hook: the edge's parts are unread)",
+                        e->parentG, g - e->parentG - (e->cross + e->ray) * e->toWeight, e->fromWeight, e->cross, e->ray, e->toWeight, ObstacleText(e->from),
+                        OriginText(e->from, e->fromOrigin), PointText(e->point), ObstacleText(e->to), OriginText(e->to, e->toOrigin), e->side,
+                        PointText(e->exit), PointText(e->arrival), g_edgeTangents ? "" : " (not found on this game)", PointText(e->start), PointText(e->goal),
+                        e->radius);
+        std::string lists = std::format("request+0x98 has {} entries, {} not finite", e->entries, e->badEntries);
+        for (std::uint32_t i = 0; i < e->shownEntries; ++i) lists += std::format("{} #{} {}", i ? ";" : ":", e->entry[i].index, ObstacleText(e->entry[i].o));
+        lists += std::format("; inside-circle list S+0x2C8 has {} points, {} not finite", e->inside, e->badInside);
+        for (std::uint32_t i = 0; i < e->shownInside; ++i)
+            lists += std::format("{} #{} {} in {}", i ? ";" : ":", e->insidePoint[i].index, ObstacleText(e->insidePoint[i].o), ObstacleText(e->insidePoint[i].parent));
+        SKSE::log::warn(MT_NAME ": path NaN seen: {} (type, position, radius){}", lists, e->listsRead ? "" : " (a read failed: the rest is unread)");
+        LogMovers("path NaN seen");  // each line reaches the file as written (OpenLog: flush_on info), before a freeze can follow
+    } else if (auto was = said.load(std::memory_order_relaxed); now - was >= 60000 && said.compare_exchange_strong(was, now)) {
+        SKSE::log::info(MT_NAME ": path NaN log: {} path edge costs not finite this session", n);
+    }
+    return g_pathUpdate(s, key, g, ctx, node);
+}
+
+void InstallPathNanLog() {
+    // mov rax,[rbp+P] (parent node); addss xmm2,[rax]; movss xmm0,[rsp+C]; addss xmm0,[rsp+R]; mulss xmm0,[child+30h]; addss xmm2,xmm0;
+    // mov [rbp+N],0; ...; lea rax,[rbp+N]; mov [rsp+20h],rax; lea r9,[rbp+K] (context); mov rcx,r14; call update; mov ecx,eax;
+    // mov rbx,[rbp+N]; test eax,eax; je; sub ecx,1; je (else: the edge is skipped)
+    const Addr fn = At(kPathEdge);
+    const Addr at = FindOnce<"48 8B 85 ?? ?? ?? ?? F3 0F 58 10 F3 0F 10 44 24 ?? F3 0F 58 44 24 ?? F3 0F 59 ?? 30 F3 0F 58 D0 48 C7 85 ?? ?? ?? ?? 00 00 00 00 49 63 07 "
+                             "48 89 ?? ?? 89 45 ?? 48 8D 14 ?? 49 8D 46 08 48 89 45 ?? 48 8D 45 ?? 48 89 45 ?? 48 8D 85 ?? ?? ?? ?? 48 89 44 24 20 4C 8D 4D ?? "
+                             "49 8B CE E8 ?? ?? ?? ?? 8B C8 48 8B 9D ?? ?? ?? ?? 85 C0 74 ?? 83 E9 01 74">(fn);
+    const Addr call = at ? at + 0x5C : 0;
+    Diff d;
+    d.Check(call && !ModuleOf(RipTarget(call, 5)), "the path search's node update call", kPathEdge, call ? call - fn : 0);
+    if (d.part) {
+        if (g_logStartup) SKSE::log::warn(MT_NAME ": path NaN log is OFF: another mod changed {}", d.Said());
+        return;
+    }
+    g_edgeParent = *reinterpret_cast<const std::int32_t*>(at + 3) - *reinterpret_cast<const std::int8_t*>(at + 0x58);
+    g_edgeCross = *reinterpret_cast<const std::uint8_t*>(at + 0x10), g_edgeRay = *reinterpret_cast<const std::uint8_t*>(at + 0x16);
+    g_edgeFrame = *reinterpret_cast<const std::int8_t*>(at + 0x58);
+    // Read only, for the log. The tangent call's arguments (one match on the five games): mov [rsp+28h],rax;
+    // lea rax,[rbp+A] (arrival point); mov [rsp+20h],rax; lea r9,[rbp+X] (exit point); mov r8,..; mov rdx,[rbx]; mov rcx,r14; call.
+    if (const Addr t = FindOnce<"48 89 44 24 28 48 8D 45 ?? 48 89 44 24 20 4C 8D 4D ?? 4C 8B ?? 48 8B 13 49 8B CE E8">(fn))
+        g_edgeTangents = true, g_edgeArrival = *reinterpret_cast<const std::int8_t*>(t + 8), g_edgeExit = *reinterpret_cast<const std::int8_t*>(t + 0x11);
+    g_pathUpdateCall = call;
+    g_pathNanCode.create(16);
+    g_pathUpdate = reinterpret_cast<decltype(g_pathUpdate)>(g_pathNanCode.write_call<5>(call, &PathUpdate));
+    Note("the path NaN log's call", kPathEdge, call - fn, 5, kWarn);
+    if (g_logStartup) SKSE::log::info(MT_NAME ": path NaN log: on");
 }
 
 // The late self-check, at kDataLoaded (`probed`: CheckTakes passed) and at the first save load or new game (plugins that
@@ -1555,8 +2138,8 @@ void Recheck(bool probed) {
     }
     if (const auto dll = g_driverSplit ? DriverHooker() : ""s; !dll.empty()) {
         g_driverSplit = false, g_split = false;
-        if (g_logStartup) SKSE::log::warn(MT_NAME ": the driver split is OFF (the rest is on): {} hooks inside the ragdoll driver update ({}), which the split runs off the "
-                                          "stepping thread", dll, Where(kDriverUpdate));
+        if (g_logStartup) SKSE::log::warn(MT_NAME ": the driver split is OFF (the rest is on): {} hooks inside the ragdoll driver update or its root delta ({}, {}), which the "
+                                          "split runs off the stepping thread", dll, Where(kDriverUpdate), Where(kRootDelta));
     }
 }
 
@@ -1611,7 +2194,7 @@ void OpenLog() {
 }  // namespace
 
 SKSEPluginInfo(
-    .Version = { 1, 1, 5, 0 },
+    .Version = { 1, 1, 6, 0 },
     .Name = "MultithreadedPhysicsNG",
     .Author = "CreationKitMcp",
     .StructCompatibility = SKSE::StructCompatibility::Independent);
@@ -1623,13 +2206,15 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse) {
     GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), dll, MAX_PATH);
     const auto ini = std::filesystem::path(dll).replace_filename(L"MultithreadedPhysicsNG.ini");
     g_logStartup = GetPrivateProfileIntW(L"General", L"LogStartup", 1, ini.c_str());
-    g_logLock = GetPrivateProfileIntW(L"General", L"LogLockWait", 0, ini.c_str());
     const auto version = REL::Module::get().version();
     if (std::ranges::find(kGames, version) == std::end(kGames)) {
         if (g_logStartup) SKSE::log::warn(MT_NAME ": game {} is not 1.4.15.0 (VR), 1.5.97.0, 1.6.640.0, 1.6.1170.0 or 1.7.104.0: nothing installed",
                         version.string());
         return true;
     }
+    InstallAiWalkFix();  // game bugs, with or without multithreading
+    InstallPathCap();
+    InstallPathNanLog();
     g_windFix = GetPrivateProfileIntW(L"General", L"WindFix", 1, ini.c_str());  // the wind fix does not need multithreading
     if (!GetPrivateProfileIntW(L"General", L"Enabled", 1, ini.c_str())) {
         if (g_logStartup) SKSE::log::info(MT_NAME ": Enabled=0 in MultithreadedPhysicsNG.ini: no multithreading or time-change fix installed");
