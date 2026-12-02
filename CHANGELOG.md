@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.1.5
+
+### Fixed
+- A crash at SkyrimSE.exe+F41B4E, or a long stall, right after the game's time speed changes at once while many bodies move (console `sgtm`, a script, bow zoom, VATS). For that one frame the game retuned physics as if the step had grown with the change: after a 1 -> 0.2 change, 5x the solver passes and stiffness. On a big pile under multithreading the number of jobs for one island then passed what Havok can count, and the game crashed (seen with Engine Fixes). The physics step now uses the time speed it was planned with (new setting TimeChangeFix, 1.6.x and 1.7.x; 1.5.97 and VR do not have this bug), and an island with more than 8,192 jobs runs that one step single-threaded. Tested in game on 1.6.1170 and 1.5.97.
+- With Engine Fixes' Havok memory option (bOverrideHavokMemorySystem = true), crashes in the physics solver: Engine Fixes hands out the solver's buffers from the ordinary heap, next to every other allocation. The solver gets a region of its own again, as in the unmodded game (twice SolverBufferMB), and a buffer the game frees twice can never be handed out while it is still in use.
+- The game ending itself when one group of touching bodies (about 300 ragdolls in one heap) needed more than the whole solver buffer; without multithreading the game retried that step for ever instead. Such a group now gets a block of memory of its own.
+- A struck body could stay frozen, or the game could crash, when a contact callback (the game's or a mod's) woke a body or put one to sleep on a worker thread.
+- A body could jump or slide once, or a ray hit or contact be skipped, the first time Havok ran some of its code on two threads at once. Those first-use checks now run once at load, before any physics thread.
+- Resting corpses and clutter in one big group with a moving body stayed awake beside it, costing physics time, instead of falling asleep again.
+- A contact listener a mod adds while a physics step runs could run on a worker thread without the lock; it never does now.
+- The world and island post-integrate listeners did not fire under the multithreaded step; they fire as in the single-threaded step (no vanilla or known mod's listener uses them).
+- Two physics steps that overlap now run single-threaded. The barrier projectile callbacks and the contact-impulse-limit callback (reached only through mods) run under the lock.
+- Wind: a storm pushed bodies twice as hard below 60 fps, 3x below 30 and 4x below 20, pinning light corpses to railings. A game bug, not from multithreading. New setting WindFix (default 1): the same push per second at any frame rate.
+
+### Compatibility
+- Every function this plugin hooks at its start now gets a 5-byte jump, so other plugins can chain through it.
+- No Grass In Objects NG 2.1.0 and later work with multithreading on (tested on 1.6.1170 with a test plugin that hooks as 2.1.0 does). 2.0.0 to 2.0.3 replace this plugin's world-lock hook: the log says so and the game runs the single-threaded physics step for that session. Update NGIO-NG to 2.1.0 or later.
+- If another plugin bypasses a hook this plugin needs, it notices at load, logs the DLL's name and runs the single-threaded step for the session instead of risking a freeze.
+- Tested in game on 1.6.640 (SKSE 2.2.3): starts, runs multithreaded, loads interiors and exteriors.
+
+### Changed
+- New settings: TimeChangeFix=1, WindFix=1 and ColourPrefetch=1 (memory for Havok's constraint colouring is fetched before it runs: in the pile test that call went from 0.68 to 0.56 ms, never slower).
+- Enabled=0 turns off multithreading and the time-change fix; the wind fix follows WindFix.
+- LogCallbackMods is gone; LogStartup's lines name the plugins that chain with this one.
+
 ## 1.1.4
 
 ### Fixed

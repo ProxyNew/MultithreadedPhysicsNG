@@ -19,7 +19,7 @@ file(TO_NATIVE_PATH "${CROWD_DEPS}/commonlib" commonlib_native)
 file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" mod_native)
 add_compile_options("/d1trimfile:${commonlib_native}" "/d1trimfile:${mod_native}")
 
-add_library(MultithreadedPhysicsNG SHARED src/havok_threads.cpp)
+add_library(MultithreadedPhysicsNG SHARED src/havok_threads.cpp src/wind_fix.cpp src/solver_arena.cpp)
 target_link_libraries(MultithreadedPhysicsNG PRIVATE CommonLibSSE::CommonLibSSE)
 # The DLL records only the PDB file name, not the build machine's path.
 target_link_options(MultithreadedPhysicsNG PRIVATE "/PDBALTPATH:%_PDB%")
