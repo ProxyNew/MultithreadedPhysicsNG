@@ -43,7 +43,7 @@ using namespace std::literals;
 using Addr = std::uintptr_t;
 inline constexpr auto kHelp = "the Multithreaded Physics NG page on Nexus Mods";  // where the conflict message box sends users
 // plugin.cpp
-#define MT_VERSION "1.2.0"  // the one version source: the plugin info, the log name; README and ini line 1 repeat it
+#define MT_VERSION "1.2.1"  // the one version source: the plugin info, the log name; README and ini line 1 repeat it
 #define MT_NAME "Multithreaded Physics NG " MT_VERSION  // every log line starts with it (adjacent literals join)
 extern bool g_logStartup;
 // A warning logged the first time its line runs this session (a template's line: per instance), under LogStartup.

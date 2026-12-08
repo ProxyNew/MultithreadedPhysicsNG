@@ -2,7 +2,12 @@
 // which serves at each job fetch, in place of its wait for a job, while it waits for the world section, while it
 // waits for an island's impulse-limit fire and at the serve points inside its own long jobs (SP). Its wait for a
 // job never blocks in another DLL's hook there (a wait it cannot leave to serve is a hang).
+// No wait spins for long: each spins for kSpinTicks, then gives up its core (Patient), since spinning threads on a
+// processor with few cores, or with the game at High priority, starve the game's other threads and the rest of the PC.
 #include "mpng.h"
+
+#include <intrin.h>
+#pragma comment(lib, "synchronization.lib")  // WaitOnAddress, WakeByAddressSingle
 
 namespace mpng {
 
@@ -50,6 +55,19 @@ struct alignas(64) Request {  // one per pool worker: a worker waits for its ans
 };
 Request g_requests[kWorkerSlots];
 std::atomic<int> g_posted{0};  // requests not yet taken (counted before the post, so never below 0)
+std::atomic<bool> g_asleep{false};  // the stepping thread blocks in JobWait; a post sets g_wake
+HANDLE g_wake = nullptr;            // auto-reset; with the job semaphore, what JobWait blocks on
+
+// A wait's spin: about 25-50 us of TSC ticks at the processors' 2-4 GHz, then it gives up its core.
+constexpr std::uint64_t kSpinTicks = 100'000;
+struct Patient {
+    std::uint64_t start = __rdtsc();
+    bool Spun() const { return __rdtsc() - start > kSpinTicks; }
+    void Wait() const {  // one step of a wait that can only poll: a pause, past the spin a yield of the core
+        if (Spun()) SwitchToThread();
+        else _mm_pause();
+    }
+};
 
 void ServePosted() {  // the stepping thread only: one server, so a posted request is taken without a CAS
     for (auto& r : g_requests) {
@@ -58,6 +76,7 @@ void ServePosted() {  // the stepping thread only: one server, so a posted reque
         r.state.store(kTaken, std::memory_order_relaxed);  // a serve from inside this callback (WorldEnter) must not run it again
         r.result = r.fn(r.a, r.b, r.c, r.d);
         r.state.store(kDone, std::memory_order_release);
+        WakeByAddressSingle(&r.state);  // a worker past its spin sleeps on the state
         measure::Served();
     }
 }
@@ -67,12 +86,18 @@ void ServePosted() {  // the stepping thread only: one server, so a posted reque
 Addr HandOver(ListenerFn fn, Addr a, Addr b, Addr c, Addr d) {
     auto& r = g_requests[tl_request];
     r.fn = fn, r.a = a, r.b = b, r.c = c, r.d = d;
-    g_posted.fetch_add(1, std::memory_order_relaxed);
+    g_posted.fetch_add(1, std::memory_order_seq_cst);
     r.state.store(kPosted, std::memory_order_release);
+    if (g_asleep.load(std::memory_order_seq_cst)) SetEvent(g_wake);  // pairs with JobWait's store of g_asleep, then load of g_posted
     measure::SlowWait slow;
-    while (r.state.load(std::memory_order_acquire) != kDone) {
-        _mm_pause();
-        slow.Tick();
+    const Patient patient;
+    for (int s; (s = r.state.load(std::memory_order_acquire)) != kDone;) {
+        if (patient.Spun()) {
+            WaitOnAddress(&r.state, &s, sizeof(s), INFINITE);  // woken by the serve's kDone; a sleep is not counted by slow
+        } else {
+            _mm_pause();
+            slow.Tick();
+        }
     }
     r.state.store(kFree, std::memory_order_relaxed);
     return r.result;
@@ -89,16 +114,16 @@ bool ServeIfPosted() {
 // Before a take of the world's critical section (WorldEnter): the stepping thread serves until it holds the section.
 LPCRITICAL_SECTION ServeUntilEntered(Addr world) {
     const auto section = tl_serve ? reinterpret_cast<LPCRITICAL_SECTION>(Read(world + off::kModifyConstraintSection)) : nullptr;
-    while (section && !TryEnterCriticalSection(section))
-        if (!ServeIfPosted()) _mm_pause();
+    for (Patient patient; section && !TryEnterCriticalSection(section);)
+        if (!ServeIfPosted()) patient.Wait();
     return section;
 }
 // The broadphase job's wait for an island's impulse-limit fire (kSolverWait): the piece that fires may be a worker
 // handing it over, so the stepping thread serves while it waits.
 void SolverWait(const volatile std::uint8_t* flag) {
     const measure::Spin spin;
-    while (*flag != 2)
-        if (!ServeIfPosted()) _mm_pause();
+    for (Patient patient; *flag != 2;)
+        if (!ServeIfPosted()) patient.Wait();
 }
 Addr QueueLock(Addr queue, Addr b, Addr c, Addr d) {
     ServeIfPosted();
@@ -106,10 +131,26 @@ Addr QueueLock(Addr queue, Addr b, Addr c, Addr d) {
 }
 void JobWait(HANDLE* semaphore) {
     if (!tl_serve) return g_jobWait(semaphore);
-    for (;;) {
-        if (ServeIfPosted()) continue;
-        for (int i = 0; i < 16 && !g_posted.load(std::memory_order_relaxed); ++i) _mm_pause();
-        if (!g_posted.load(std::memory_order_acquire) && WaitForSingleObject(*semaphore, 0) == WAIT_OBJECT_0) return;
+    for (Patient patient;;) {
+        if (ServeIfPosted()) {
+            patient = {};
+            continue;
+        }
+        if (WaitForSingleObject(*semaphore, 0) == WAIT_OBJECT_0) return;
+        if (!patient.Spun()) {
+            _mm_pause();
+            continue;
+        }
+        // Past the spin it blocks on the semaphore and the wake a post sets: as the game's wait, plus the serve
+        g_asleep.store(true, std::memory_order_seq_cst);
+        if (!g_posted.load(std::memory_order_seq_cst)) {
+            const HANDLE both[] = {*semaphore, g_wake};
+            if (WaitForMultipleObjects(2, both, FALSE, INFINITE) == WAIT_OBJECT_0) {
+                g_asleep.store(false, std::memory_order_relaxed);
+                return;
+            }
+        }
+        g_asleep.store(false, std::memory_order_relaxed);
     }
 }
 template <int I>
@@ -133,6 +174,7 @@ Diff CheckHandOver() {  // call the queue's lock; call the semaphore wait; the f
     return d;
 }
 void WriteHandOver() {  // a later hook at one of the seven calls is chained again (Recheck)
+    if (!g_wake) g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     const ListenerFn take[] = {&WorldEnter<0>, &WorldEnter<1>, &WorldEnter<2>, &WorldEnter<3>, &WorldEnter<4>};
     for (int i = 0; i < 5; ++i) Write(kWorldTakes[i], g_worldTake[i], take[i]);
     Write(kFetchCall, g_queueLock, &QueueLock);

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1
+
+### Fixed
+- Stutter, and on some systems a freeze of the game and the whole PC (reported entering Windhelm's Candlehearth Hall). In 1.2.0 a thread waiting for another during the physics step kept its processor core busy for as long as it waited; on processors with few cores, or with the game at High priority, those waits took the cores the game and Windows needed. A wait now gives up its core after about 50 microseconds.
+
+### Known limits
+- Windows 7 is not supported (the DLL does not load there and the game runs without it).
+
 ## 1.2.0
 
 ### Changed
