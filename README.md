@@ -20,6 +20,12 @@ Download from Nexus Mods (Multithreaded Physics NG) and install with a mod manag
 and `MultithreadedPhysicsNG.ini` into `Data/SKSE/Plugins`. The settings are described in the ini. The plugin stores
 nothing in saves.
 
+## In-game switch
+
+With SKSE Menu Framework (optional) installed, its menu has a "Multithreaded Physics NG" page with one checkbox that
+turns multithreaded physics on or off while you play, so you can compare both in your own game. The choice is saved
+and kept at the next start; the plugin's fixes stay installed either way.
+
 ## Build
 
 Visual Studio 2022 with the C++ x64 tools and vcpkg, then from the repository root:

@@ -19,7 +19,15 @@ file(TO_NATIVE_PATH "${CROWD_DEPS}/commonlib" commonlib_native)
 file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" mod_native)
 add_compile_options("/d1trimfile:${commonlib_native}" "/d1trimfile:${mod_native}")
 
-add_library(MultithreadedPhysicsNG SHARED src/havok_threads.cpp src/wind_fix.cpp src/solver_arena.cpp)
+add_library(MultithreadedPhysicsNG SHARED
+    src/plugin.cpp src/install.cpp src/patch.cpp src/step.cpp src/worker_callbacks.cpp src/handover.cpp src/thread_tables.cpp src/schema_slots.cpp
+    src/solver_overflow.cpp src/game_fixes.cpp src/menu.cpp)
 target_link_libraries(MultithreadedPhysicsNG PRIVATE CommonLibSSE::CommonLibSSE)
 # The DLL records only the PDB file name, not the build machine's path.
 target_link_options(MultithreadedPhysicsNG PRIVATE "/PDBALTPATH:%_PDB%")
+# Measuring instruments (src/measure.cpp, define MPNG_MEASURE): only a build.ps1 -Measure build has them, never a release.
+option(MEASURE "Measuring instruments (build.ps1 -Measure); never in a release DLL" OFF)
+if(MEASURE)
+    target_sources(MultithreadedPhysicsNG PRIVATE src/measure.cpp)
+    target_compile_definitions(MultithreadedPhysicsNG PRIVATE MPNG_MEASURE)
+endif()

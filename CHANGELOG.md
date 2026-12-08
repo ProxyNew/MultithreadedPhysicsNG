@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.0
+
+### Changed
+- A physics callback that fires on a Havok worker thread (the game's or a mod's) is handed to the stepping thread and runs there, as in the unmodded game.
+- When another plugin hooks one of the same places after this one, this plugin now chains onto that hook instead of turning multithreading off. It turns itself off only for a change it cannot follow, with a message box and a log line saying why.
+- Impulse-limit callbacks (breakable constraints) run in the multithreaded step, handed to the stepping thread, instead of forcing the single-threaded step.
+- In fights with Precision, world contact callbacks whose listeners do nothing are no longer handed over; such fights run about as fast as with 1.1.6.
+- New in-game switch: with SKSE Menu Framework, a "Multithreaded Physics NG" page turns multithreaded physics on or off while playing. The choice is saved.
+- `Workers` is capped at 4 (it was 11); 6 and 8 measured no faster than 4.
+- `Enabled=0` now installs nothing, including the game fixes.
+
+### Removed
+- Settings `WindFix`, `SolverBufferMB`, `ThreadMemoryCap`, `ColourPrefetch`, `DriverSplit` and `ActionsInJobs`. A line with one of them in an old ini does nothing.
+- The wind fix: a game bug that multithreading neither causes nor worsens.
+- The colour prefetch, after reports of worse performance with it in some cases.
+- The plugin's own solver buffer; the solver uses the game's buffer again.
+- The NaN path search limit: the freeze it stopped was seen only in our own stress test, never in a player report.
+
 ## 1.1.6
 
 ### Fixed
