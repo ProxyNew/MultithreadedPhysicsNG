@@ -6,7 +6,6 @@
 // processor with few cores, or with the game at High priority, starve the game's other threads and the rest of the PC.
 #include "mpng.h"
 
-#include <intrin.h>
 #pragma comment(lib, "synchronization.lib")  // WaitOnAddress, WakeByAddressSingle
 
 namespace mpng {
@@ -44,7 +43,7 @@ constexpr Hook kServeCalls[] = {{{REL::ID(62262), 0x9A, 0xAA6CAA, 0xAE16AA}, kBo
 // [TlsGetValue]): an island's later pieces wait there until its first piece (the first to decrement its count) has
 // fired 61784 (the impulse limit c row).
 constexpr Site kSolverWait{REL::ID(81098), 0x3D0, 0xE5F580, 0xEBB7D0};
-ListenerFn g_queueLock = nullptr, g_worldTake[5], g_serveCall[std::size(kServeCalls)];
+ListenerFn g_queueLock = nullptr, g_worldTake[std::size(kWorldTakes)], g_serveCall[std::size(kServeCalls)];
 void (*g_jobWait)(HANDLE*) = nullptr;
 
 enum : int { kFree, kPosted, kTaken, kDone };
@@ -153,13 +152,17 @@ void JobWait(HANDLE* semaphore) {
         g_asleep.store(false, std::memory_order_relaxed);
     }
 }
-template <int I>
-Addr WorldEnter(Addr world, Addr b, Addr c, Addr d) {
+}  // namespace
+// The stepping thread: fn(world, ...) with the world section taken, serving while it waits for it (WorldEnter, JR's command runs).
+Addr WithSection(ListenerFn fn, Addr world, Addr b, Addr c, Addr d) {
     const auto held = ServeUntilEntered(world);
-    const auto result = g_worldTake[I](world, b, c, d);
+    const auto result = fn(world, b, c, d);
     if (held) LeaveCriticalSection(held);
     return result;
 }
+namespace {
+template <int I>
+Addr WorldEnter(Addr world, Addr b, Addr c, Addr d) { return WithSection(g_worldTake[I], world, b, c, d); }
 template <int I>
 Addr ServePoint(Addr a, Addr b, Addr c, Addr d) {
     ServeIfPosted();
@@ -173,10 +176,10 @@ Diff CheckHandOver() {  // call the queue's lock; call the semaphore wait; the f
     for (const auto& c : kWorldTakes) d.Check(c);
     return d;
 }
-void WriteHandOver() {  // a later hook at one of the seven calls is chained again (Recheck)
+void WriteHandOver() {  // a later hook at one of its seven calls is chained again (Recheck), as at every Write
     if (!g_wake) g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    const ListenerFn take[] = {&WorldEnter<0>, &WorldEnter<1>, &WorldEnter<2>, &WorldEnter<3>, &WorldEnter<4>};
-    for (int i = 0; i < 5; ++i) Write(kWorldTakes[i], g_worldTake[i], take[i]);
+    const ListenerFn take[std::size(kWorldTakes)] = {&WorldEnter<0>, &WorldEnter<1>, &WorldEnter<2>, &WorldEnter<3>, &WorldEnter<4>};
+    for (std::size_t i = 0; i < std::size(take); ++i) Write(kWorldTakes[i], g_worldTake[i], take[i]);
     Write(kFetchCall, g_queueLock, &QueueLock);
     Write(kFindCall, g_jobWait, &JobWait);
 }

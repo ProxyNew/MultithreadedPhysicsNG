@@ -118,8 +118,8 @@ void Load(const wchar_t* ini) {
     if (LARGE_INTEGER f; QueryPerformanceFrequency(&f)) g_freq = f.QuadPart;
     g_windowSteps = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"StepWindow", 120, ini)), 1, kMaxWindow);
     g_flipEvery = static_cast<int>(GetPrivateProfileIntW(L"General", L"RouteFlip", 0, ini));
-    SKSE::log::info(ST_NAME ": measuring build (MPNG_MEASURE, not a release): CallbackCount={} StepWindow={} RouteFlip={}",
-                    g_callbacks ? 1 : 0, g_windowSteps, g_flipEvery);
+    SKSE::log::info(ST_NAME ": measuring build (MPNG_MEASURE, not a release): CallbackCount={} StepWindow={} RouteFlip={}", g_callbacks ? 1 : 0,
+                    g_windowSteps, g_flipEvery);
 }
 void StepStart() {
     CallbackStepStart();

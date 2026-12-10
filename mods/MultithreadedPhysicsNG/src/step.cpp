@@ -124,8 +124,11 @@ int RunMt(Addr world, Addr queue, Addr pool, float dt) {  // world: the hkpWorld
     static const auto lock = reinterpret_cast<void (*)(Addr)>(At(kLockWorld)), unlock = reinterpret_cast<void (*)(Addr)>(At(kUnlockWorld)),
                       split = reinterpret_cast<void (*)(Addr)>(At(kSplit));
     lock(world), split(world), unlock(world);
+    // Order: NoteQuiet before g_world (a served fire trusts the quiet note only for g_world's world); RouteLists before
+    // the step's first job; g_handing set last and cleared first
     NoteQuiet(world);
-    g_world = world;  // c
+    g_world = world;  // read by c (BarrierEnter) and QF
+    RouteLists();
     g_handing = true, tl_serve = true;  // HO: this step's callbacks come to this thread (handover.cpp)
     const auto result = g_mtStep(world, queue, pool, dt);
     g_handing = false, tl_serve = false;

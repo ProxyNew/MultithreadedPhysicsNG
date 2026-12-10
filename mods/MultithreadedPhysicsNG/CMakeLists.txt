@@ -20,7 +20,7 @@ file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" mod_native)
 add_compile_options("/d1trimfile:${commonlib_native}" "/d1trimfile:${mod_native}")
 
 add_library(MultithreadedPhysicsNG SHARED
-    src/plugin.cpp src/install.cpp src/patch.cpp src/step.cpp src/worker_callbacks.cpp src/handover.cpp src/thread_tables.cpp src/schema_slots.cpp
+    src/plugin.cpp src/install.cpp src/patch.cpp src/step.cpp src/worker_callbacks.cpp src/handover.cpp src/job_routing.cpp src/thread_tables.cpp src/schema_slots.cpp
     src/solver_overflow.cpp src/game_fixes.cpp src/menu.cpp)
 target_link_libraries(MultithreadedPhysicsNG PRIVATE CommonLibSSE::CommonLibSSE)
 # The DLL records only the PDB file name, not the build machine's path.

@@ -61,6 +61,7 @@ constexpr Part kParts[] = {
     {CheckMtCall, WriteMtCall, false},    // M
     {CheckJobCap, nullptr, false},        // JC
     {CheckHandOver, WriteHandOver, false},        // HO
+    {nullptr, WriteJobRouting, false},            // JR: checks its own calls; a difference leaves HO as it is
     {CheckServePoints, WriteServePoints, false},  // SP
     {CheckSolverWait, WriteSolverWait, false},    // HO's spin
     {CheckAiWalk, WriteAiWalk, false},            // AW

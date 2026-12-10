@@ -43,7 +43,7 @@ using namespace std::literals;
 using Addr = std::uintptr_t;
 inline constexpr auto kHelp = "the Multithreaded Physics NG page on Nexus Mods";  // where the conflict message box sends users
 // plugin.cpp
-#define MT_VERSION "1.2.1"  // the one version source: the plugin info, the log name; README and ini line 1 repeat it
+#define MT_VERSION "1.2.2"  // the one version source: the plugin info, the log name; README and ini line 1 repeat it
 #define MT_NAME "Multithreaded Physics NG " MT_VERSION  // every log line starts with it (adjacent literals join)
 extern bool g_logStartup;
 // A warning logged the first time its line runs this session (a template's line: per instance), under LogStartup.
@@ -97,6 +97,11 @@ inline constexpr int kEntityContactListenerCount = 0x298;  // hkpEntity: contact
 inline constexpr int kOwnerOffset = 0x20;                  // hkpCollidable: ownerOffset (int8)
 inline constexpr int kObjectWorld = 0x10;                  // hkpWorldObject: world
 inline constexpr int kBroadPhaseSection = 0x28;            // hkpBroadPhase: criticalSection
+// hkJobQueue (JR; read in 64222 and 64224, 1.6.1170): the range of queue indexes that belong to one thread each; the
+// table of jobs bound to a thread (registerJobWithCpuThread): its entry count, and the first entry's queue index (int8,
+// an entry is kQueueBoundEntry bytes); each queue index's list of the queue indexes its thread reads (int8, -1 ends it)
+inline constexpr int kQueueThreadFirst = 0x44, kQueueThreadEnd = 0x4C, kQueueBoundIndex = 0x59, kQueueBoundEntry = 8, kQueueBoundJobs = 0x64;
+inline constexpr int kQueueLists = 0xCC, kQueueList = 0x1C;
 // The iNumThreads holder (P2), unnamed: the worker count at +0x10; +0x20 and +0x30 still 0 before the pool is made
 inline constexpr int kHolderWorkers = 0x10, kHolderStarted = 0x20, kHolderPool = 0x30;
 }  // namespace off
@@ -225,8 +230,13 @@ extern thread_local bool tl_serve;      // this thread runs M (RunMt)
 extern thread_local int tl_request;     // this pool worker's request slot (G1's Router), else -1
 using ListenerFn = Addr (*)(Addr, Addr, Addr, Addr);
 Addr HandOver(ListenerFn fn, Addr a, Addr b, Addr c, Addr d);
+Addr WithSection(ListenerFn fn, Addr world, Addr b, Addr c, Addr d);  // the stepping thread: fn with the world section taken
 Diff CheckHandOver();  // HO
 void WriteHandOver();
+// job_routing.cpp
+void WriteJobRouting();  // JR: its own check; where it does not fit the hand-over runs as before
+void RouteLists();       // JR: before each multithreaded step
+// handover.cpp
 Diff CheckServePoints();  // SP
 void WriteServePoints();
 Diff CheckSolverWait();  // HO's spin

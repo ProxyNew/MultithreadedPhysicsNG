@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.2
+
+### Changed
+- Less waiting in the physics step when many callbacks fire (fights with Precision, many actors). A callback that fires on a Havok worker thread is still run on the stepping thread, but the two jobs that fire whole runs of callbacks (post-collide and setup-callback) now run on the stepping thread themselves, and a worker's run of contact commands is handed over as one piece instead of one callback at a time. In a 300-actor battle the hand-over cost of a step fell to about a third; the step was as fast as or faster than 1.2.1 in every test launch, with no added cost in quiet interiors.
+- On every supported game version: run on 1.6.1170 and 1.5.97, checked against the executable's code on 1.6.640, 1.7.104 and VR 1.4.15. Where one of its eight call sites differs, the log says so and callbacks are handed over one at a time as in 1.2.1.
+
 ## 1.2.1
 
 ### Fixed
