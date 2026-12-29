@@ -10,9 +10,9 @@ with.
 
 ## Requirements
 
-- Skyrim Special Edition 1.5.97, 1.6.640, 1.6.1170 or 1.7.104 (Steam), or Skyrim VR 1.4.15. Any other version logs one
-  line and installs nothing.
-- SKSE for your game version; Address Library for SKSE Plugins on 1.6.640, 1.6.1170 and 1.7.104.
+- Skyrim Special Edition 1.5.97, 1.6.640, 1.6.1170 or 1.7.104 (Steam) or 1.6.1179 (GOG), or Skyrim VR 1.4.15. Any other
+  version logs one line and installs nothing.
+- SKSE for your game version; Address Library for SKSE Plugins on 1.6.640, 1.6.1170, 1.6.1179 and 1.7.104.
 
 ## Install
 
@@ -28,11 +28,20 @@ and kept at the next start; the plugin's fixes stay installed either way.
 
 ## Build
 
-Visual Studio 2022 with the C++ x64 tools and vcpkg, then from the repository root:
+Visual Studio with the C++ x64 tools and its "C++ CMake tools" component (CMake and Ninja), and vcpkg. Copy
+`local-env-TEMPLATE.cmake` to `local-env.cmake` and fill in the paths of vcpkg and of a CommonLibSSE-NG checkout
+(alandtse/CommonLibVR, branch `ng`, with its submodules; 1.2.3 was built on tag v20.1.0).
+Then:
 
 ```
-pwsh -NoProfile -File build.ps1 -Project mods/MultithreadedPhysicsNG
+pwsh -NoProfile -File build.ps1
 ```
+
+writes `build/release/MultithreadedPhysicsNG.dll`. `-Test` also builds and runs the offline tests in `test/`; `-Measure`
+builds the measuring instruments of `src/measure.cpp` in, into `build/measure` (never released).
+
+[docs/sites.md](docs/sites.md) is the specification: every place the plugin changes in the game and why, how it lives
+with other plugins, and the known limits.
 
 ## License
 

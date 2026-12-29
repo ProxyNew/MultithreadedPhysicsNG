@@ -1,0 +1,7 @@
+build*/
+/.vs
+.idea/
+local-env.cmake
+test-output/
+bin/
+obj/

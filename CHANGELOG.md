@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.3
+
+### Fixed
+- A rare crash during start-up, with the loading screen up (an access violation executing address 0, reported on 1.7.104). The plugin pointed a game call at its hook a moment before it had stored where the hook calls on to; the loading screen's animation, running on another thread, could use the hook in between. Every hook now knows where it calls on to before it goes live. On every supported game version.
+
+### New
+- The GOG version of the game, 1.6.1179. Every game function the plugin hooks, patches or relies on is the same, instruction by instruction, as on Steam's 1.6.1170; not run in game.
+
+### Changed
+- The log line "slot guard: ... outgrew its slot" no longer appears for disabled joints, which are harmless.
+- The repository builds with CMake presets and a `local-env.cmake` instead of a shared CommonLib cache, and holds the full specification (`docs/sites.md`).
+
 ## 1.2.2
 
 ### Changed
