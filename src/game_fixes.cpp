@@ -6,6 +6,8 @@
 // dropped (rbx is the offset already); 1.5.97 and VR store the pointer for their erase, which the second thunk does.
 #include "mpng.h"
 
+#include <xbyak/xbyak.h>
+
 namespace mpng
 {
 	namespace
@@ -57,54 +59,84 @@ namespace mpng
 		static_assert(kWalkAE.size() == 56 && kWalkSE.size() == 60);
 		bool AiWalkStock(Addr at) { return Bytes(at, REL::Module::IsAE() ? kWalkAE : kWalkSE); }
 
-		// After AiWalkStock(at): both calls (at, at2 = 42710 +0xD2) through thunks in g_code.
+		// The fix's own code, by Xbyak: each constructor's lines are the instructions, in order. The knowledge is in rsi on AE,
+		// r14 on 1.5.97 and VR; its +28h is the listener array. The three thunks are written into g_code.
+		constexpr std::size_t kThunk = 16;  // room for one (Xbyak throws past it)
+		struct BeforeCall : Xbyak::CodeGenerator
+		{  // the set-up the thunk's call replaces, then the array pointer becomes an offset
+			explicit BeforeCall(bool ae) :
+				CodeGenerator(kThunk, g_code.allocate(kThunk))
+			{
+				const auto& knowledge = ae ? rsi : r14;
+				mov(rax, ptr[rdi]);
+				mov(rdx, knowledge);
+				mov(rcx, rdi);
+				sub(rbx, ptr[knowledge + 0x28]);
+				ret();
+			}
+		};
+		struct AfterFirst : Xbyak::CodeGenerator
+		{  // the offset becomes a pointer into the array as it is now
+			explicit AfterFirst(bool ae) :
+				CodeGenerator(kThunk, g_code.allocate(kThunk))
+			{
+				add(rbx, ptr[(ae ? rsi : r14) + 0x28]);
+				test(eax, eax);
+				ret();
+			}
+		};
+		struct AfterSecondSE : Xbyak::CodeGenerator
+		{  // 1.5.97 and VR: the same, and the pointer stored for the walk's erase
+			AfterSecondSE() :
+				CodeGenerator(kThunk, g_code.allocate(kThunk))
+			{
+				add(rbx, ptr[r14 + 0x28]);
+				mov(ptr[rsp + 0xC0], rbx);  // the walk's [rsp+0B8h]
+				ret();
+			}
+		};
+		// What replaces the N bytes at `at` in the game: built here, then written there in one go.
+		template <std::size_t N>
+		struct GameCode : Xbyak::CodeGenerator
+		{
+			Addr         at;
+			std::uint8_t bytes[N];
+			explicit GameCode(Addr a) :
+				CodeGenerator(N, bytes), at(a) {}
+			void CallThunk(const CodeGenerator& thunk) { call(thunk.getCode() + (reinterpret_cast<Addr>(bytes) - at)); }  // the distance as from `at`
+			void Write()
+			{
+				nop(N - getSize());  // the bytes left over
+				REL::safe_write(at, bytes, N);
+			}
+		};
+
+		// After AiWalkStock(at): both calls (at, at2 = 42710 +0xD2) through the thunks.
 		void InstallAiWalkFix(Addr at, Addr at2)
 		{
-			const bool         ae = REL::Module::IsAE();
-			const std::uint8_t r = ae ? 0x48 : 0x49;  // the knowledge is in rsi on AE, r14 on 1.5.97 and VR: REX.W, + B for r14
-			// Before a listener call: the set-up it replaces, then the array pointer becomes an offset.
-			const std::uint8_t pre[] = {
-				0x48, 0x8B, 0x07,     // mov rax,[rdi]
-				r, 0x8B, 0xD6,        // mov rdx,<knowledge>
-				0x48, 0x8B, 0xCF,     // mov rcx,rdi
-				r, 0x2B, 0x5E, 0x28,  // sub rbx,[<knowledge>+28h]
-				0xC3                  // ret
-			};
-			// After the first call: the offset becomes a pointer into the array as it is now.
-			const std::uint8_t post[] = {
-				r, 0x03, 0x5E, 0x28,  // add rbx,[<knowledge>+28h]
-				0x85, 0xC0,           // test eax,eax
-				0xC3                  // ret
-			};
-			// After the second call on 1.5.97 and VR: the same, and the pointer stored for the walk's erase.
-			const std::uint8_t post2[] = {
-				0x49, 0x03, 0x5E, 0x28,                          // add rbx,[r14+28h]
-				0x48, 0x89, 0x9C, 0x24, 0xC0, 0x00, 0x00, 0x00,  // mov [rsp+0C0h],rbx (the walk's [rsp+0B8h])
-				0xC3                                             // ret
-			};
-			const auto put = [](const std::uint8_t* p, std::size_t n) { return reinterpret_cast<Addr>(std::memcpy(g_code.allocate(n), p, n)); };
-			const auto call = [](std::uint8_t* p, Addr from, Addr to) {
-				const auto rel = static_cast<std::int32_t>(to - (from + 5));
-				p[0] = 0xE8, std::memcpy(p + 1, &rel, 4);
-			};
-			// What the two calls become; the five 0s are filled in by call() below.
-			std::uint8_t one[14] = {
-				0, 0, 0, 0, 0,     // call pre
-				0xFF, 0x50, 0x10,  // call [rax+10h]
-				0, 0, 0, 0, 0,     // call post
-				0x90               // nop
-			};
-			std::uint8_t two[20] = {
-				0, 0, 0, 0, 0,          // call pre
-				0xFF, 0x50, 0x20,       // call [rax+20h]
-				0x48, 0x8B, 0x4E, 0x28  // AE: mov rcx,[rsi+28h]; 1.5.97 and VR: call post2 (5 bytes) over it
-			};  // then the 7-byte nop below
-			const auto toPre = put(pre, sizeof(pre));
-			call(one, at, toPre), call(one + 8, at + 8, put(post, sizeof(post))), call(two, at2, toPre);
-			if (!ae)
-				call(two + 8, at2 + 8, put(post2, sizeof(post2)));
-			std::memcpy(two + (ae ? 12 : 13), "\x0F\x1F\x80\x00\x00\x00\x00", 7);  // a 7-byte nop
-			REL::safe_write(at, one, sizeof(one)), REL::safe_write(at2, two, ae ? 19 : 20);
+			const bool       ae = REL::Module::IsAE();
+			const BeforeCall before(ae);
+			const AfterFirst afterFirst(ae);
+
+			GameCode<14> first(at);
+			first.CallThunk(before);
+			first.call(first.ptr[first.rax + 0x10]);
+			first.CallThunk(afterFirst);
+			first.Write();
+
+			if (ae) {
+				GameCode<19> second(at2);
+				second.CallThunk(before);
+				second.call(second.ptr[second.rax + 0x20]);
+				second.mov(second.rcx, second.ptr[second.rsi + 0x28]);
+				second.Write();
+			} else {
+				GameCode<20> second(at2);
+				second.CallThunk(before);
+				second.call(second.ptr[second.rax + 0x20]);
+				second.CallThunk(AfterSecondSE());
+				second.Write();
+			}
 		}
 
 		const float* g_gtm = nullptr;      // the game's global time multiplier

@@ -100,7 +100,8 @@ target_include_directories(
 		${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(${PROJECT_NAME} PRIVATE ${CommonLibName}::${CommonLibName})
+find_package(xbyak CONFIG REQUIRED)
+target_link_libraries(${PROJECT_NAME} PRIVATE ${CommonLibName}::${CommonLibName} xbyak::xbyak)
 target_precompile_headers(${PROJECT_NAME} PRIVATE src/PCH.h)
 
 target_compile_options(
