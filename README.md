@@ -45,4 +45,5 @@ with other plugins, and the known limits.
 
 ## License
 
-GPL-3.0-or-later (LICENSE.txt).
+GPL-3.0-or-later (LICENSE.txt). The licenses of the libraries inside the DLL are in THIRD-PARTY-NOTICES.txt, which
+every package that holds the DLL must include.
