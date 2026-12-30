@@ -242,19 +242,19 @@ namespace mpng
 	// the address past them and jumps to SolverWait(rbx), so SolverWait returns into the game's function and a crash in a
 	// served listener unwinds through the game's own frame. The job's body keeps rsp 16-aligned (its call [TlsGetValue]
 	// right after runs at the same rsp), so after the push SolverWait sees a call's entry (rsp % 16 == 8) with the game's
-	// home area above; that call leaves no volatile register live. mov rcx,rbx; push [rip+7] (the 64-bit return address);
-	// jmp [rip+9]; pad; back; fn. A later change there is Off.
+	// home area above; that call leaves no volatile register live. A later change there is Off.
 	void WriteSolverWait()
 	{
-		std::uint8_t wait[32] = {
-			0x48, 0x8B, 0xCB,           // mov rcx,rbx
-			0xFF, 0x35, 0x07, 0, 0, 0,  // push [rip+7]: back, at +16
-			0xFF, 0x25, 0x09, 0, 0, 0,  // jmp [rip+9]: fn, at +24
-			0xCC                        // pad
-		};
-		const Addr back = At(kSolverWait) + 7, waitFn = reinterpret_cast<Addr>(&SolverWait);
-		std::memcpy(wait + 16, &back, sizeof(back)), std::memcpy(wait + 24, &waitFn, sizeof(waitFn));
-		Branch(At(kSolverWait), reinterpret_cast<Addr>(std::memcpy(g_code.allocate(sizeof(wait)), wait, sizeof(wait))), 7);
+		Thunk        wait(32);
+		Xbyak::Label back, fn;
+		wait.mov(wait.rcx, wait.rbx);
+		wait.push(wait.qword[wait.rip + back]);  // the return address
+		wait.jmp(wait.ptr[wait.rip + fn]);
+		wait.L(back);
+		wait.dq(At(kSolverWait) + 7);
+		wait.L(fn);
+		wait.dq(reinterpret_cast<Addr>(&SolverWait));
+		Branch(At(kSolverWait), wait.Start(), 7);
 		Note(kSolverWait, 0, 7);
 	}
 

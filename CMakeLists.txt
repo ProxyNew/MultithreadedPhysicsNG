@@ -129,7 +129,7 @@ if (MPNG_TESTS)
 	target_compile_features(hook_test PRIVATE cxx_std_23)
 	target_compile_definitions(hook_test PRIVATE ENABLE_COMMONLIBSSE_TESTING)  # REL::Module::mock
 	target_include_directories(hook_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-	target_link_libraries(hook_test PRIVATE ${CommonLibName}::${CommonLibName})
+	target_link_libraries(hook_test PRIVATE ${CommonLibName}::${CommonLibName} xbyak::xbyak)
 	target_precompile_headers(hook_test PRIVATE src/PCH.h)
 	target_compile_options(hook_test PRIVATE /utf-8 /Zc:__cplusplus)
 	add_test(NAME hook_test COMMAND hook_test)

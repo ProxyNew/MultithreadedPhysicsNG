@@ -41,8 +41,7 @@ namespace mpng
 				kIslandSize, 0,
 				"\x89\x86\x24\x01\x00\x00"sv,  // mov [rsi+124h],eax
 				0,
-				"\x66\x0F\x1F\x44\x00\x00"sv  // nop
-			},
+				[](Asm& code) { code.nop(6); } },
 			// IS: test r14d,r14d; sete al; test al,al; mov [rcx+85h],al. sete al -> mov al,1; nop: task +0x84/+0x85 = 1 for every
 			// island, so it is not coloured and one job solves it whole
 			{
@@ -52,9 +51,10 @@ namespace mpng
 				"\x84\xC0"                     // test al,al
 				"\x88\x81\x85\x00\x00\x00"sv,  // mov [rcx+85h],al
 				0,
-				"\xB0\x01"  // mov al,1
-				"\x90"sv    // nop
-			}
+				[](Asm& code) {
+					code.mov(code.al, 1);
+					code.nop();
+				} }
 		};
 		// Written at kDataLoaded and not noted: a later change there is not detected.
 		// PS: test r8b,3; je +67h -> jmp. RR: call [TlsGetValue]; mov ecx,[tls index]; mov r15d,1; then mov edx,r15d -> mov
@@ -66,7 +66,7 @@ namespace mpng
 				"\x41\xF6\xC0\x03"  // test r8b,3
 				"\x74\x67"sv,       // je +67h
 				0x3FD,
-				"\xEB"sv  // jmp (the 67h stays)
+				[](Asm& code) { code.db(0xEB); }  // je's opcode becomes jmp's; its distance stays
 			},
 			{ kIntegrateJob, 0x96, "\xFF\x15"sv, 0x96, {} },  // call [TlsGetValue]
 			{ kIntegrateJob, 0x9C, "\x8B\x0D"sv, 0x9C, {} },  // mov ecx,[tls index]
@@ -76,9 +76,10 @@ namespace mpng
 				"\x41\x8B\xD7"              // mov edx,r15d
 				"\x48\x8B\xF8"sv,           // mov rdi,rax
 				0xA8,
-				"\x8B\xD0"  // mov edx,eax
-				"\x90"sv    // nop
-			}
+				[](Asm& code) {
+					code.mov(code.edx, code.eax);
+					code.nop();
+				} }
 		};
 
 		// ---- The door: MtStep, at M, calls whatever H leads to now (a mod's step hook there runs), and the call that reaches D

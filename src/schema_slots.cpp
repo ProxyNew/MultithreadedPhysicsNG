@@ -18,9 +18,10 @@ namespace mpng
 		constexpr auto kModFlagsGame =
 			"\x0F\xB6\x91\x3A\x01\x00\x00"  // movzx edx,byte [rcx+13Ah]
 			"\x0A\x90\x3A\x01\x00\x00"sv;   // or dl,[rax+13Ah]
-		constexpr auto kModFlagsWrite =
-			"\x80\xCA\x07"     // or dl,7
-			"\x0F\x1F\x00"sv;  // nop
+		constexpr auto kModFlagsWrite = [](Asm& code) {
+			code.or_(code.dl, 7);
+			code.nop(3);
+		};
 		constexpr Patch kModFlagPatches[] = { { kModFlags[0], -7, kModFlagsGame, 0, kModFlagsWrite },
 			{ kModFlags[1], -7, kModFlagsGame, 0, kModFlagsWrite },
 			{ kModFlags[2], -7, kModFlagsGame, 0, kModFlagsWrite } };
@@ -55,16 +56,17 @@ namespace mpng
 				WARN_ONCE(MT_NAME ": slot guard: a constraint's schema outgrew its slot; it was skipped for that step (first this session)");
 		}
 		Addr SlotStub(Addr guard)
-		{  // sub rsp,38h; mov [rsp+20h],rdi; call [rip+9]; add rsp,38h; ret; guard at +24
-			std::uint8_t stub[32] = {
-				0x48, 0x83, 0xEC, 0x38,        // sub rsp,38h
-				0x48, 0x89, 0x7C, 0x24, 0x20,  // mov [rsp+20h],rdi
-				0xFF, 0x15, 0x09, 0, 0, 0,     // call [rip+9]: guard, at +24
-				0x48, 0x83, 0xC4, 0x38,        // add rsp,38h
-				0xC3                           // ret
-			};
-			std::memcpy(stub + 24, &guard, sizeof(guard));
-			return reinterpret_cast<Addr>(std::memcpy(g_code.allocate(sizeof(stub)), stub, sizeof(stub)));
+		{
+			Thunk        stub(32);
+			Xbyak::Label to;
+			stub.sub(stub.rsp, 0x38);
+			stub.mov(stub.ptr[stub.rsp + 0x20], stub.rdi);
+			stub.call(stub.ptr[stub.rip + to]);
+			stub.add(stub.rsp, 0x38);
+			stub.ret();
+			stub.L(to);
+			stub.dq(guard);
+			return stub.Start();
 		}
 	}  // namespace
 

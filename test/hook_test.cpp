@@ -41,22 +41,26 @@ int main()
 	// The "game": call sites, half through an E8 and half through a slot, and the function they lead to
 	auto*      game = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 0x100000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
 	const auto base = reinterpret_cast<Addr>(game);
-	std::memcpy(game + kOriginal, "\xB8\x01\x00\x00\x00\xC3", 6);  // mov eax,1; ret
-	static std::deque<Hook> hooks;                                 // kept by address
+	Asm        original(16, game + kOriginal);
+	original.mov(original.eax, 1);
+	original.ret();
+	static std::deque<Hook> hooks;  // kept by address
 	for (int i = 0; i < kHooks; ++i) {
 		const std::size_t at = i * kStride, call = at + 0x1C, slot = kSlots + 8 * i;  // some rel32s cross a cache line, as 63589 +0x7C's does
-		std::memcpy(game + at, "\x48\x83\xEC\x28\xEB\x16", 6);                        // sub rsp,28h; jmp to the call
+		Asm               start(call - at, game + at), code(kStride - 0x1C, game + call);
+		start.sub(start.rsp, 0x28);
+		start.jmp(game + call);
 		if (i % 2) {
-			const auto rel = static_cast<std::int32_t>(slot - (call + 6));
-			std::memcpy(game + call, "\xFF\x15", 2), std::memcpy(game + call + 2, &rel, 4), std::memcpy(game + call + 6, "\x48\x83\xC4\x28\xC3", 5);
-			const Addr original = base + kOriginal;
-			std::memcpy(game + slot, &original, 8);
+			code.call(code.ptr[code.rip + (game + slot)]);
+			const Addr to = base + kOriginal;
+			std::memcpy(game + slot, &to, 8);
 			hooks.push_back({ { REL::ID(0), 0, slot, 0 }, { REL::ID(0), 0, kOriginal, 0 }, 8 });
 		} else {
-			const auto rel = static_cast<std::int32_t>(kOriginal - (call + 5));
-			game[call] = 0xE8, std::memcpy(game + call + 1, &rel, 4), std::memcpy(game + call + 5, "\x48\x83\xC4\x28\xC3", 5);
+			code.call(game + kOriginal);
 			hooks.push_back({ { REL::ID(0), 0, call, 0 }, { REL::ID(0), 0, kOriginal, 0 }, 5 });
 		}
+		code.add(code.rsp, 0x28);
+		code.ret();
 	}
 	REL::Module::mock({ 1, 5, 97, 0 }, REL::Module::Runtime::SE, L"SkyrimSE.exe"sv, base);
 	g_code.set_trampoline(game + 0x80000, 0x80000);

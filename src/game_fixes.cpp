@@ -6,8 +6,6 @@
 // dropped (rbx is the offset already); 1.5.97 and VR store the pointer for their erase, which the second thunk does.
 #include "mpng.h"
 
-#include <xbyak/xbyak.h>
-
 namespace mpng
 {
 	namespace
@@ -59,13 +57,11 @@ namespace mpng
 		static_assert(kWalkAE.size() == 56 && kWalkSE.size() == 60);
 		bool AiWalkStock(Addr at) { return Bytes(at, REL::Module::IsAE() ? kWalkAE : kWalkSE); }
 
-		// The fix's own code, by Xbyak: each constructor's lines are the instructions, in order. The knowledge is in rsi on AE,
-		// r14 on 1.5.97 and VR; its +28h is the listener array. The three thunks are written into g_code.
-		constexpr std::size_t kThunk = 16;  // room for one (Xbyak throws past it)
-		struct BeforeCall : Xbyak::CodeGenerator
+		// The fix's own code. The knowledge is in rsi on AE, r14 on 1.5.97 and VR; its +28h is the listener array.
+		struct BeforeCall : Thunk
 		{  // the set-up the thunk's call replaces, then the array pointer becomes an offset
 			explicit BeforeCall(bool ae) :
-				CodeGenerator(kThunk, g_code.allocate(kThunk))
+				Thunk(16)
 			{
 				const auto& knowledge = ae ? rsi : r14;
 				mov(rax, ptr[rdi]);
@@ -75,20 +71,20 @@ namespace mpng
 				ret();
 			}
 		};
-		struct AfterFirst : Xbyak::CodeGenerator
+		struct AfterFirst : Thunk
 		{  // the offset becomes a pointer into the array as it is now
 			explicit AfterFirst(bool ae) :
-				CodeGenerator(kThunk, g_code.allocate(kThunk))
+				Thunk(16)
 			{
 				add(rbx, ptr[(ae ? rsi : r14) + 0x28]);
 				test(eax, eax);
 				ret();
 			}
 		};
-		struct AfterSecondSE : Xbyak::CodeGenerator
+		struct AfterSecondSE : Thunk
 		{  // 1.5.97 and VR: the same, and the pointer stored for the walk's erase
 			AfterSecondSE() :
-				CodeGenerator(kThunk, g_code.allocate(kThunk))
+				Thunk(16)
 			{
 				add(rbx, ptr[r14 + 0x28]);
 				mov(ptr[rsp + 0xC0], rbx);  // the walk's [rsp+0B8h]
@@ -97,13 +93,13 @@ namespace mpng
 		};
 		// What replaces the N bytes at `at` in the game: built here, then written there in one go.
 		template <std::size_t N>
-		struct GameCode : Xbyak::CodeGenerator
+		struct GameCode : Asm
 		{
 			Addr         at;
 			std::uint8_t bytes[N];
 			explicit GameCode(Addr a) :
-				CodeGenerator(N, bytes), at(a) {}
-			void CallThunk(const CodeGenerator& thunk) { call(thunk.getCode() + (reinterpret_cast<Addr>(bytes) - at)); }  // the distance as from `at`
+				Asm(N, bytes), at(a) {}
+			void CallThunk(const Thunk& thunk) { call(thunk.getCode() + (reinterpret_cast<Addr>(bytes) - at)); }  // the distance as from `at`
 			void Write()
 			{
 				nop(N - getSize());  // the bytes left over

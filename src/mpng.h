@@ -157,10 +157,18 @@ namespace mpng
 		return d;
 	}
 	extern SKSE::Trampoline g_code;
-	void                    Branch(Addr at, Addr to, std::size_t len = 5);
-	void                    Detour(Addr fn, Addr to, Addr& orig);
-	Addr                    Jump(Addr to);
-	void                    Wrap(Addr at, std::uint8_t n, Addr to, Addr& orig);
+	// Code this mod writes is Xbyak's: a line is an instruction. A Thunk goes straight into g_code (Xbyak throws past `room`).
+	using Asm = Xbyak::CodeGenerator;
+	struct Thunk : Asm
+	{
+		explicit Thunk(std::size_t room) :
+			Asm(room, g_code.allocate(room)) {}
+		Addr Start() const { return reinterpret_cast<Addr>(getCode()); }
+	};
+	void Branch(Addr at, Addr to, std::size_t len = 5);
+	void Detour(Addr fn, Addr to, Addr& orig);
+	Addr Jump(Addr to);
+	void Wrap(Addr at, std::uint8_t n, Addr to, Addr& orig);
 	// ---- The late self-check (Recheck): each code write of this mod (n bytes at its site + off, 8 = a pointer). orig: where
 	// this mod's hook keeps what it calls on to; another DLL's hook there later is re-wrapped, any other difference runs the
 	// single-thread step for the session (Off). chain (H only): another DLL's E8 there is followed as it is. plain (a fire
@@ -188,14 +196,14 @@ namespace mpng
 	bool SlotOrChain(const Site& table, std::ptrdiff_t off, Addr game);
 	bool EntryOrChain(const Site& fn, std::string_view bytes);
 	// A byte patch: the game's bytes at site + off, and the instruction at site + to (named when a check fails), replaced
-	// by `write` unless it is empty. A part's patches are checked and written all or none.
+	// by the code `write` makes (as many bytes), unless it is null. A part's patches are checked and written all or none.
 	struct Patch
 	{
 		Site             site;
 		std::ptrdiff_t   off;
 		std::string_view game;
 		std::ptrdiff_t   to;
-		std::string_view write;
+		void (*write)(Asm&);
 	};
 	Diff CheckPatches(std::span<const Patch> patches);
 	void WritePatches(std::span<const Patch> patches, bool note);  // note: kept for the late self-check

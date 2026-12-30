@@ -61,13 +61,13 @@ namespace mpng
 	// (Recheck) can point it elsewhere in one store.
 	Addr Jump(Addr to)
 	{
-		const auto             at = (reinterpret_cast<Addr>(g_code.allocate(23)) + 7) & ~Addr{ 7 };
-		constexpr std::uint8_t code[8] = {
-			0xFF, 0x25, 2, 0, 0, 0,  // jmp [rip+2]: to, at +8
-			0xCC, 0xCC               // pad
-		};
-		std::memcpy(reinterpret_cast<void*>(at), code, sizeof(code));
-		std::memcpy(reinterpret_cast<void*>(at + 8), &to, sizeof(to));
+		const auto   at = (reinterpret_cast<Addr>(g_code.allocate(23)) + 7) & ~Addr{ 7 };
+		Asm          code(16, reinterpret_cast<void*>(at));
+		Xbyak::Label target;
+		code.jmp(code.ptr[code.rip + target]);
+		code.align(8);
+		code.L(target);
+		code.dq(to);
 		return at;
 	}
 	// One locked store of n (2, 4 or 8) bytes into code or a table that other threads may run or read meanwhile; n 3: bytes
@@ -93,10 +93,9 @@ namespace mpng
 	{
 		std::uint8_t patch[8];
 		std::memcpy(patch, reinterpret_cast<const void*>(at), sizeof(patch));
-		const auto rel = static_cast<std::int32_t>(Jump(to) - (at + 5));
-		patch[0] = 0xE9;
-		std::memcpy(patch + 1, &rel, sizeof(rel));
-		std::memset(patch + 5, 0x90, len - 5);
+		Asm code(len, patch);
+		code.jmp(patch + (Jump(to) - at), Asm::T_NEAR);  // the distance as from `at`
+		code.nop(len - 5, false);
 		LONG64 value;
 		std::memcpy(&value, patch, sizeof(value));
 		Store(at, value, 8);
@@ -126,12 +125,13 @@ namespace mpng
 	{
 		if (*reinterpret_cast<const std::uint8_t*>(fn) == 0xE9)
 			return Wrap(fn, 5, to, orig);
-		std::uint8_t stub[20] = {};
-		std::memcpy(stub, reinterpret_cast<const void*>(fn), 6);
-		stub[6] = 0xFF, stub[7] = 0x25;  // jmp [rip]
-		const Addr next = fn + 6;
-		std::memcpy(stub + 12, &next, sizeof(next));
-		orig = reinterpret_cast<Addr>(std::memcpy(g_code.allocate(sizeof(stub)), stub, sizeof(stub)));
+		Thunk        stub(20);
+		Xbyak::Label next;
+		stub.db(reinterpret_cast<const std::uint8_t*>(fn), 6);
+		stub.jmp(stub.ptr[stub.rip + next]);
+		stub.L(next);
+		stub.dq(fn + 6);
+		orig = stub.Start();
 		Branch(fn, to, 6);
 	}
 
@@ -152,10 +152,13 @@ namespace mpng
 	void WritePatches(std::span<const Patch> patches, bool note)
 	{
 		for (const auto& p : patches)
-			if (!p.write.empty()) {
-				REL::safe_write(At(p.site) + p.to, p.write.data(), p.write.size());
+			if (p.write) {
+				std::uint8_t bytes[16];
+				Asm          code(sizeof(bytes), bytes);
+				p.write(code);
+				REL::safe_write(At(p.site) + p.to, bytes, code.getSize());
 				if (note)
-					Note(p.site, p.to, static_cast<std::uint8_t>(p.write.size()));
+					Note(p.site, p.to, static_cast<std::uint8_t>(code.getSize()));
 			}
 	}
 
