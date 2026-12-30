@@ -168,12 +168,26 @@ namespace mpng
 	{
 		const auto decodeA = At(kDecodeA), decodeB = At(kDecodeB);
 		Diff       d;  // each code check names the instruction a hook would replace
-		// add r15,r9; call [TlsGetValue]   ...   lea rax,[scratch]; shufps; lea rcx,[rcx+rcx*2]; shl rcx,7
-		d.Check(Match<"4D 03 F9 FF 15 ?? ?? ?? ??">(decodeA), kDecodeA, 3);
-		d.Check(Match<"48 8D 05 ?? ?? ?? ?? 45 0F C6 C0 00 48 8D 0C 49 48 C1 E1 07">(At(kDecodeALea)), kDecodeALea);
-		// dec ebx; call [TlsGetValue]   ...   movsxd r8,eax; lea rax,[scratch]; lea rdi,[r8+r8*2]; shl rdi,7
-		d.Check(Match<"FF CB FF 15 ?? ?? ?? ??">(decodeB), kDecodeB, 2);
-		d.Check(Match<"4C 63 C0 48 8D 05 ?? ?? ?? ?? 4B 8D 3C 40 48 C1 E7 07">(decodeB + 8), kDecodeB, 0xB);
+		d.Check(Match<
+					"4D 03 F9 "                     // add r15,r9
+					"FF 15 ?? ?? ?? ??">(decodeA),  // call [TlsGetValue]
+			kDecodeA, 3);
+		d.Check(Match<
+					"48 8D 05 ?? ?? ?? ?? "           // lea rax,[scratch]
+					"45 0F C6 C0 00 "                 // shufps xmm8,xmm8,0
+					"48 8D 0C 49 "                    // lea rcx,[rcx+rcx*2]
+					"48 C1 E1 07">(At(kDecodeALea)),  // shl rcx,7
+			kDecodeALea);
+		d.Check(Match<
+					"FF CB "                        // dec ebx
+					"FF 15 ?? ?? ?? ??">(decodeB),  // call [TlsGetValue]
+			kDecodeB, 2);
+		d.Check(Match<
+					"4C 63 C0 "                   // movsxd r8,eax
+					"48 8D 05 ?? ?? ?? ?? "       // lea rax,[scratch]
+					"4B 8D 3C 40 "                // lea rdi,[r8+r8*2]
+					"48 C1 E7 07">(decodeB + 8),  // shl rdi,7
+			kDecodeB, 0xB);
 		// the displacements differ per game; both decoders still use the same import and the same scratch
 		d.Check(RipTarget(decodeA + 3, 6) == RipTarget(decodeB + 2, 6), kDecodeA, 3);
 		d.Check(RipTarget(At(kDecodeALea), 7) == RipTarget(decodeB + 0xB, 7), kDecodeALea);
@@ -223,7 +237,11 @@ namespace mpng
 		// lea rcx,[MemoryManager]; call GetThreadScrapHeap
 		d.Check(Bytes(lifoAlloc + 0x27, "\x48\x8D\x0D"sv) && RipTarget(lifoAlloc + 0x27, 7) == At(kMemoryManager), kLifoAlloc, 0x27);
 		d.Check(CallTo(lifoAlloc + 0x2E, At(kScrapOf)), kLifoAlloc, 0x2E);
-		d.Check(Bytes(At(kThreadMemory), "\x40\x53\x48\x83\xEC\x20\x48\x8D\x05"sv), kThreadMemory);  // G1's
+		constexpr auto kThreadMemoryEntry =  // G1's
+			"\x40\x53"                       // push rbx
+			"\x48\x83\xEC\x20"               // sub rsp,20h
+			"\x48\x8D\x05"sv;                // lea rax,[..]
+		d.Check(Bytes(At(kThreadMemory), kThreadMemoryEntry), kThreadMemory);
 		return d;
 	}
 	void WriteLifo()
@@ -245,8 +263,15 @@ namespace mpng
 		{ REL::ID(64742), 0x23, 0xB36393, 0xB71173 },
 		{ REL::ID(64808), 0x17, 0xB4B247, 0xB86027 }, { REL::ID(67550), 0x17, 0xBE79F7, 0xC228A7 } };
 	void           PrimeKeyFlags()
-	{  // mov [rsp+8],rbx; mov [rsp+10h],rsi; push rdi; sub rsp,20h; or r9d,-1; mov byte [rcx],0
-		if (!EntryOrChain(kKeyCheck, "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xEC\x20\x41\x83\xC9\xFF\xC6\x01\x00"sv))
+	{
+		constexpr auto kKeyCheckEntry =
+			"\x48\x89\x5C\x24\x08"  // mov [rsp+8],rbx
+			"\x48\x89\x74\x24\x10"  // mov [rsp+10h],rsi
+			"\x57"                  // push rdi
+			"\x48\x83\xEC\x20"      // sub rsp,20h
+			"\x41\x83\xC9\xFF"      // or r9d,-1
+			"\xC6\x01\x00"sv;       // mov byte [rcx],0
+		if (!EntryOrChain(kKeyCheck, kKeyCheckEntry))
 			return;
 		for (const auto& s : kKeyFlags)  // the rel32 at +2; the imm8 0 ends the instruction
 			if (const auto at = At(s); Bytes(at, "\x80\x3D"sv) && !*reinterpret_cast<const std::uint8_t*>(at + 6))

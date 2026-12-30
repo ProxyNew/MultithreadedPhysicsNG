@@ -229,7 +229,13 @@ namespace mpng
 	Diff CheckSolverWait()
 	{  // the spin, then the TlsGetValue call
 		Diff d;
-		d.Check(Match<"0F B6 03 3C 02 75 F9 8B 0D ?? ?? ?? ?? FF 15">(At(kSolverWait)), kSolverWait);
+		d.Check(Match<
+					"0F B6 03 "                 // movzx eax,byte [rbx]
+					"3C 02 "                    // cmp al,2
+					"75 F9 "                    // jne back to the movzx
+					"8B 0D ?? ?? ?? ?? "        // mov ecx,[tls index]
+					"FF 15">(At(kSolverWait)),  // call [TlsGetValue]
+			kSolverWait);
 		return d;
 	}
 	// The spin has no call in it nor a slot to hook: its 7 bytes (16-aligned) become an E9 to a frameless stub that pushes
@@ -240,8 +246,13 @@ namespace mpng
 	// jmp [rip+9]; pad; back; fn. A later change there is Off.
 	void WriteSolverWait()
 	{
-		std::uint8_t wait[32] = { 0x48, 0x8B, 0xCB, 0xFF, 0x35, 0x07, 0, 0, 0, 0xFF, 0x25, 0x09, 0, 0, 0, 0xCC };
-		const Addr   back = At(kSolverWait) + 7, waitFn = reinterpret_cast<Addr>(&SolverWait);
+		std::uint8_t wait[32] = {
+			0x48, 0x8B, 0xCB,           // mov rcx,rbx
+			0xFF, 0x35, 0x07, 0, 0, 0,  // push [rip+7]: back, at +16
+			0xFF, 0x25, 0x09, 0, 0, 0,  // jmp [rip+9]: fn, at +24
+			0xCC                        // pad
+		};
+		const Addr back = At(kSolverWait) + 7, waitFn = reinterpret_cast<Addr>(&SolverWait);
 		std::memcpy(wait + 16, &back, sizeof(back)), std::memcpy(wait + 24, &waitFn, sizeof(waitFn));
 		Branch(At(kSolverWait), reinterpret_cast<Addr>(std::memcpy(g_code.allocate(sizeof(wait)), wait, sizeof(wait))), 7);
 		Note(kSolverWait, 0, 7);

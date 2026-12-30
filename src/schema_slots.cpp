@@ -14,8 +14,13 @@ namespace mpng
 			{ { REL::ID(81102), 0x1AC, 0xE6017C, 0xEBC3CC }, kGenericBuild, 5 } };
 		constexpr Site kSchemaInfo{ REL::ID(61834), 0, 0xA91A90, 0xACC490 };  // (atoms, size, info): info[1] the schema size
 		// RM: or dl,[rax+13Ah] -> or dl,7; nop at the three reads of a body's response modifier flags
-		constexpr Site  kModFlags[] = { { REL::ID(62249), 0x173, 0xAA4383, 0xADED83 }, { REL::ID(62252), 0x154, 0xAA4A74, 0xADF474 }, { REL::ID(62253), 0xD9, 0xAA4BD9, 0xADF5D9 } };
-		constexpr auto  kModFlagsGame = "\x0F\xB6\x91\x3A\x01\x00\x00\x0A\x90\x3A\x01\x00\x00"sv, kModFlagsWrite = "\x80\xCA\x07\x0F\x1F\x00"sv;
+		constexpr Site kModFlags[] = { { REL::ID(62249), 0x173, 0xAA4383, 0xADED83 }, { REL::ID(62252), 0x154, 0xAA4A74, 0xADF474 }, { REL::ID(62253), 0xD9, 0xAA4BD9, 0xADF5D9 } };
+		constexpr auto kModFlagsGame =
+			"\x0F\xB6\x91\x3A\x01\x00\x00"  // movzx edx,byte [rcx+13Ah]
+			"\x0A\x90\x3A\x01\x00\x00"sv;   // or dl,[rax+13Ah]
+		constexpr auto kModFlagsWrite =
+			"\x80\xCA\x07"     // or dl,7
+			"\x0F\x1F\x00"sv;  // nop
 		constexpr Patch kModFlagPatches[] = { { kModFlags[0], -7, kModFlagsGame, 0, kModFlagsWrite },
 			{ kModFlags[1], -7, kModFlagsGame, 0, kModFlagsWrite },
 			{ kModFlags[2], -7, kModFlagsGame, 0, kModFlagsWrite } };
@@ -51,7 +56,13 @@ namespace mpng
 		}
 		Addr SlotStub(Addr guard)
 		{  // sub rsp,38h; mov [rsp+20h],rdi; call [rip+9]; add rsp,38h; ret; guard at +24
-			std::uint8_t stub[32] = { 0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0x7C, 0x24, 0x20, 0xFF, 0x15, 0x09, 0, 0, 0, 0x48, 0x83, 0xC4, 0x38, 0xC3 };
+			std::uint8_t stub[32] = {
+				0x48, 0x83, 0xEC, 0x38,        // sub rsp,38h
+				0x48, 0x89, 0x7C, 0x24, 0x20,  // mov [rsp+20h],rdi
+				0xFF, 0x15, 0x09, 0, 0, 0,     // call [rip+9]: guard, at +24
+				0x48, 0x83, 0xC4, 0x38,        // add rsp,38h
+				0xC3                           // ret
+			};
 			std::memcpy(stub + 24, &guard, sizeof(guard));
 			return reinterpret_cast<Addr>(std::memcpy(g_code.allocate(sizeof(stub)), stub, sizeof(stub)));
 		}
@@ -59,12 +70,25 @@ namespace mpng
 
 	Diff CheckSlotGuard()
 	{  // rdi the end and r9 the cursor at both calls, each call (or another DLL's E8 there, which the guard calls)
-		Diff       d;
-		const auto job = At(kBuildJob);
-		d.Check(Bytes(job + 0xDD, "\x48\x8B\x79\x20"sv) && Bytes(job + 0x113, "\x4C\x8D\x8C\x24\xF0\x00\x00\x00"sv) &&
-					Bytes(job + 0x192, "\x66\x83\x39\x19\x75\x0F\x41\xB0\x01\x48\x8D\x54\x24\x20"sv) && Bytes(job + 0x1A5, "\xEB\x0A\x4C\x8D\x44\x24\x20"sv),
+		Diff           d;
+		const auto     job = At(kBuildJob);
+		constexpr auto kPickBuild =
+			"\x66\x83\x39\x19"         // cmp word [rcx],19h
+			"\x75\x0F"                 // jne the generic build
+			"\x41\xB0\x01"             // mov r8b,1
+			"\x48\x8D\x54\x24\x20"sv;  // lea rdx,[rsp+20h]
+		constexpr auto kGenericSetUp =
+			"\xEB\x0A"                 // jmp past the generic build
+			"\x4C\x8D\x44\x24\x20"sv;  // lea r8,[rsp+20h]
+
+		d.Check(Bytes(job + 0xDD, "\x48\x8B\x79\x20"sv) &&                       // mov rdi,[rcx+20h]
+					Bytes(job + 0x113, "\x4C\x8D\x8C\x24\xF0\x00\x00\x00"sv) &&  // lea r9,[rsp+0F0h]
+					Bytes(job + 0x192, kPickBuild) && Bytes(job + 0x1A5, kGenericSetUp),
 			kBuildJob, 0xDD);
-		d.Check(Bytes(At(kSchemaInfo), "\x33\xC0\x49\x89\x48\x10"sv), kSchemaInfo);
+		constexpr auto kInfoEntry =
+			"\x33\xC0"             // xor eax,eax
+			"\x49\x89\x48\x10"sv;  // mov [r8+10h],rcx
+		d.Check(Bytes(At(kSchemaInfo), kInfoEntry), kSchemaInfo);
 		for (const auto& c : kBuildCalls) d.Check(c);
 		return d;
 	}

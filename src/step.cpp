@@ -37,19 +37,49 @@ namespace mpng
 		// Written at plugin load and noted for the late self-check.
 		constexpr Patch kIslandPatches[] = {
 			// IP: mov [rsi+124h],eax -> nop: a type-3 world keeps the 0 the constructor wrote to +0x124 before (+0x10D1), as a type-2 world: no packing
-			{ kIslandSize, 0, "\x89\x86\x24\x01\x00\x00"sv, 0, "\x66\x0F\x1F\x44\x00\x00"sv },
+			{
+				kIslandSize, 0,
+				"\x89\x86\x24\x01\x00\x00"sv,  // mov [rsi+124h],eax
+				0,
+				"\x66\x0F\x1F\x44\x00\x00"sv  // nop
+			},
 			// IS: test r14d,r14d; sete al; test al,al; mov [rcx+85h],al. sete al -> mov al,1; nop: task +0x84/+0x85 = 1 for every
 			// island, so it is not coloured and one job solves it whole
-			{ kIslandSolve, -3, "\x45\x85\xF6\x0F\x94\xC0\x84\xC0\x88\x81\x85\x00\x00\x00"sv, 0, "\xB0\x01\x90"sv }
+			{
+				kIslandSolve, -3,
+				"\x45\x85\xF6"                 // test r14d,r14d
+				"\x0F\x94\xC0"                 // sete al
+				"\x84\xC0"                     // test al,al
+				"\x88\x81\x85\x00\x00\x00"sv,  // mov [rcx+85h],al
+				0,
+				"\xB0\x01"  // mov al,1
+				"\x90"sv    // nop
+			}
 		};
 		// Written at kDataLoaded and not noted: a later change there is not detected.
 		// PS: test r8b,3; je +67h -> jmp. RR: call [TlsGetValue]; mov ecx,[tls index]; mov r15d,1; then mov edx,r15d -> mov
 		// edx,eax; nop: eax still holds the TlsGetValue result (+0x9C and +0xA2 write ecx and r15d only), so a retrying
 		// integrate job polls its own queue row; r15d stays 1 for the no-wait flag. The rel32s between are not compared.
-		constexpr Patch kIntegratePatches[] = { { kIntegrateJob, 0x3F9, "\x41\xF6\xC0\x03\x74\x67"sv, 0x3FD, "\xEB"sv },
-			{ kIntegrateJob, 0x96, "\xFF\x15"sv, 0x96, {} },
-			{ kIntegrateJob, 0x9C, "\x8B\x0D"sv, 0x9C, {} },
-			{ kIntegrateJob, 0xA2, "\x41\xBF\x01\x00\x00\x00\x41\x8B\xD7\x48\x8B\xF8"sv, 0xA8, "\x8B\xD0\x90"sv } };
+		constexpr Patch kIntegratePatches[] = {
+			{
+				kIntegrateJob, 0x3F9,
+				"\x41\xF6\xC0\x03"  // test r8b,3
+				"\x74\x67"sv,       // je +67h
+				0x3FD,
+				"\xEB"sv  // jmp (the 67h stays)
+			},
+			{ kIntegrateJob, 0x96, "\xFF\x15"sv, 0x96, {} },  // call [TlsGetValue]
+			{ kIntegrateJob, 0x9C, "\x8B\x0D"sv, 0x9C, {} },  // mov ecx,[tls index]
+			{
+				kIntegrateJob, 0xA2,
+				"\x41\xBF\x01\x00\x00\x00"  // mov r15d,1
+				"\x41\x8B\xD7"              // mov edx,r15d
+				"\x48\x8B\xF8"sv,           // mov rdi,rax
+				0xA8,
+				"\x8B\xD0"  // mov edx,eax
+				"\x90"sv    // nop
+			}
+		};
 
 		// ---- The door: MtStep, at M, calls whatever H leads to now (a mod's step hook there runs), and the call that reaches D
 		// runs RunMt with the queue, pool and dt the game loaded, so the order is the single-threaded one.
@@ -191,7 +221,10 @@ namespace mpng
 	{
 		Diff d;
 		d.Check(CallOrChain(kStCall, At(kStepDelta)), kStCall);
-		d.Check(Bytes(At(kStepDelta), "\x48\x89\x5C\x24\x08\x57"sv), kStepDelta);
+		constexpr auto kStepEntry =
+			"\x48\x89\x5C\x24\x08"  // mov [rsp+8],rbx
+			"\x57"sv;               // push rdi
+		d.Check(Bytes(At(kStepDelta), kStepEntry), kStepDelta);
 		d.Check(*reinterpret_cast<const std::uint8_t*>(At(kTasksQueued)) == 1, kTasksQueued);
 		return d;
 	}
@@ -212,10 +245,19 @@ namespace mpng
 	void WriteMtCall() { Write(kMtCall, g_mtStep, &MtStep); }
 	Diff CheckJobCap()
 	{  // the layout MostIslandJobs reads, as the broadphase job reads it
-		const auto layout = At(kCollideLayout);
-		Diff       d;
-		d.Check(Bytes(layout, "\x48\x8D\x81\x98\x00\x00\x00"sv) && Bytes(layout + 0x11, "\x48\x8D\x41\x78"sv), kCollideLayout);
-		d.Check(Bytes(layout + 0x2C, "\x41\x8B\x99\x60\x01\x00\x00\xEB\x07\x41\x8B\x99\x64\x01\x00\x00\x8B\x79\x10\x4C\x8B\x61\x08"sv), kCollideLayout, 0x2C);
+		const auto     layout = At(kCollideLayout);
+		Diff           d;
+		constexpr auto kSectorReads =
+			"\x41\x8B\x99\x60\x01\x00\x00"  // mov ebx,[r9+160h]
+			"\xEB\x07"                      // jmp past the next mov
+			"\x41\x8B\x99\x64\x01\x00\x00"  // mov ebx,[r9+164h]
+			"\x8B\x79\x10"                  // mov edi,[rcx+10h]
+			"\x4C\x8B\x61\x08"sv;           // mov r12,[rcx+8]
+
+		d.Check(Bytes(layout, "\x48\x8D\x81\x98\x00\x00\x00"sv) &&  // lea rax,[rcx+98h]
+					Bytes(layout + 0x11, "\x48\x8D\x41\x78"sv),     // lea rax,[rcx+78h]
+			kCollideLayout);
+		d.Check(Bytes(layout + 0x2C, kSectorReads), kCollideLayout, 0x2C);
 		return d;
 	}
 	Diff CheckIslandPatches() { return CheckPatches(kIslandPatches); }

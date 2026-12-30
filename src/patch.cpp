@@ -62,7 +62,10 @@ namespace mpng
 	Addr Jump(Addr to)
 	{
 		const auto             at = (reinterpret_cast<Addr>(g_code.allocate(23)) + 7) & ~Addr{ 7 };
-		constexpr std::uint8_t code[8] = { 0xFF, 0x25, 2, 0, 0, 0, 0xCC, 0xCC };
+		constexpr std::uint8_t code[8] = {
+			0xFF, 0x25, 2, 0, 0, 0,  // jmp [rip+2]: to, at +8
+			0xCC, 0xCC               // pad
+		};
 		std::memcpy(reinterpret_cast<void*>(at), code, sizeof(code));
 		std::memcpy(reinterpret_cast<void*>(at + 8), &to, sizeof(to));
 		return at;

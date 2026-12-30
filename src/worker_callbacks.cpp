@@ -35,10 +35,23 @@ namespace mpng
 			Count            count;
 			const char*      name;
 		};
-		constexpr Row  SlotRow(Site table, std::uint16_t slot, Site fn, const char* name) { return { Row::kSlot, table, fn, slot, {}, kAlways, name }; }
-		constexpr Row  EntryRow(Site fn, std::string_view entry, Count count, const char* name) { return { Row::kEntry, fn, {}, 0, entry, count, name }; }
-		constexpr Row  CallRow(Site at, Site fire, Count count, const char* name) { return { Row::kCall, at, fire, 0, {}, count, name }; }
-		constexpr auto kC3Entry = "\x40\x53\x48\x83\xEC\x20\x48\x89\x74\x24\x38"sv;       // push rbx; sub rsp,20h; mov [rsp+38h],rsi
+		constexpr Row SlotRow(Site table, std::uint16_t slot, Site fn, const char* name) { return { Row::kSlot, table, fn, slot, {}, kAlways, name }; }
+		constexpr Row EntryRow(Site fn, std::string_view entry, Count count, const char* name) { return { Row::kEntry, fn, {}, 0, entry, count, name }; }
+		constexpr Row CallRow(Site at, Site fire, Count count, const char* name) { return { Row::kCall, at, fire, 0, {}, count, name }; }
+		// The entry rows' first bytes
+		constexpr auto kWorldPointEntry =
+			"\x40\x53"                     // push rbx
+			"\x48\x83\xEC\x20"             // sub rsp,20h
+			"\x8B\x81\x60\x02\x00\x00"sv;  // mov eax,[rcx+260h]
+		constexpr auto kEntityPointEntry =
+			"\x40\x53"                         // push rbx
+			"\x48\x83\xEC\x20"                 // sub rsp,20h
+			"\x0F\xB7\x81\x98\x02\x00\x00"sv;  // movzx eax,word [rcx+298h]
+		constexpr auto kC3Entry =
+			"\x40\x53"                 // push rbx
+			"\x48\x83\xEC\x20"         // sub rsp,20h
+			"\x48\x89\x74\x24\x38"sv;  // mov [rsp+38h],rsi
+
 		constexpr Site kAcousticTable{ REL::ID(196126), 0, 0x15A50D0, 0x161C270 };        // the acoustic listener's vtable
 		constexpr Site kBarrierTable{ REL::ID(209899), 0, 0x1676B78, 0x16F9C10 };         // BarrierPhantomCallbackShape's
 		constexpr Site kWaterfallTable{ REL::ID(190253), 0, 0x15699B8, 0x15E1730 };       // bhkWaterfall's
@@ -51,8 +64,8 @@ namespace mpng
             SlotRow(kAcousticTable, 0x38, { REL::ID(25677), 0, 0x396B00, 0x3A6380 }, "acoustic 7"),
             SlotRow(kAcousticTable, 0x40, { REL::ID(25678), 0, 0x396C40, 0x3A64C0 }, "acoustic 8"),
             // entry hooks: 4 callers each, 2 of them contact-manager vfuncs, so no call site serves
-            EntryRow({ REL::ID(61771), 0, 0xA8CAB0, 0xAC74B0 }, "\x40\x53\x48\x83\xEC\x20\x8B\x81\x60\x02\x00\x00"sv, kAlways, "world contact point"),
-            EntryRow({ REL::ID(61708), 0, 0xA8A350, 0xAC4D50 }, "\x40\x53\x48\x83\xEC\x20\x0F\xB7\x81\x98\x02\x00\x00"sv, kEntity, "entity contact point"),
+            EntryRow({ REL::ID(61771), 0, 0xA8CAB0, 0xAC74B0 }, kWorldPointEntry, kAlways, "world contact point"),
+            EntryRow({ REL::ID(61708), 0, 0xA8A350, 0xAC4D50 }, kEntityPointEntry, kEntity, "entity contact point"),
             CallRow({ REL::ID(61963), 0xA6, 0xA97B76, 0xAD2576 }, { REL::ID(61769), 0, 0xA8C7D0, 0xAC71D0 }, kConstraint, "world constraint 61769"),
             CallRow({ REL::ID(61502), 0x1B, 0xA8032B, 0xABAD2B }, { REL::ID(61766), 0, 0xA8C3B0, 0xAC6DB0 }, kConstraint, "world 61766 a"),
             CallRow({ REL::ID(61503), 0x12, 0xA80362, 0xABAD62 }, kWorldFire61767, kConstraint, "world 61767 a"),

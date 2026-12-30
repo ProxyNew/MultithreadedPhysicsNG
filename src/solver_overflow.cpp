@@ -43,12 +43,24 @@ namespace mpng
 	// installed, when the memory system's check or the solver allocator's alloc is not the game's.
 	bool InstallSolverOverflow(Addr system)
 	{
-		const Addr vtable = Read(system), check = Read(vtable + 0x38), allocator = system + 0xE0, solverVtable = Read(allocator);
-		const Addr alloc = Read(solverVtable + 0x18), free = Read(solverVtable + 0x20);
-		// BufFree sits 16 bytes after BufAlloc on every image. add rcx,0E0h; jmp: the solver allocator's check, mov r8d,[rcx+10h]; sub r8d,[rcx+8]; cmp edx,r8d; setle al; ret
-		if (ModuleOf(check) || ModuleOf(solverVtable) || ModuleOf(alloc) || free != alloc + 0x10 || !Bytes(check, "\x48\x81\xC1\xE0\x00\x00\x00\xE9"sv) ||
-			!Bytes(check + 12 + *reinterpret_cast<const std::int32_t*>(check + 8), "\x44\x8B\x41\x10\x44\x2B\x41\x08\x41\x3B\xD0\x0F\x9E\xC0\xC3"sv) ||
-			!Bytes(alloc, "\x45\x33\xC0\xE9"sv))  // xor r8d,r8d; jmp: the buffer alloc
+		const Addr     vtable = Read(system), check = Read(vtable + 0x38), allocator = system + 0xE0, solverVtable = Read(allocator);
+		const Addr     alloc = Read(solverVtable + 0x18), free = Read(solverVtable + 0x20);
+		constexpr auto kSystemCheck =
+			"\x48\x81\xC1\xE0\x00\x00\x00"  // add rcx,0E0h
+			"\xE9"sv;                       // jmp to the solver allocator's check
+		constexpr auto kAllocatorCheck =
+			"\x44\x8B\x41\x10"  // mov r8d,[rcx+10h]
+			"\x44\x2B\x41\x08"  // sub r8d,[rcx+8]
+			"\x41\x3B\xD0"      // cmp edx,r8d
+			"\x0F\x9E\xC0"      // setle al
+			"\xC3"sv;           // ret
+		constexpr auto kBufferAlloc =
+			"\x45\x33\xC0"  // xor r8d,r8d
+			"\xE9"sv;       // jmp
+		// BufFree sits 16 bytes after BufAlloc on every image.
+		if (ModuleOf(check) || ModuleOf(solverVtable) || ModuleOf(alloc) || free != alloc + 0x10 || !Bytes(check, kSystemCheck) ||
+			!Bytes(check + 12 + *reinterpret_cast<const std::int32_t*>(check + 8), kAllocatorCheck) ||
+			!Bytes(alloc, kBufferAlloc))
 			return false;
 		g_soAlloc = reinterpret_cast<AllocFn>(alloc), g_soFree = reinterpret_cast<FreeFn>(free);
 		// The free first, the check last: a block of its own never reaches the stock free, and the check passes only with both.
